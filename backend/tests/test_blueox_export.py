@@ -1711,6 +1711,18 @@ def test_sweep_azimuth_identity_is_axial() -> None:
     assert [f.check for f in fails] == ["azimuth_spread"]
 
 
+def test_sweep_azimuths_one_rounding_step_apart_are_distinct() -> None:
+    """Two parallel wells on one pad at 179.4 and 179.5 deg carry their
+    own as-built bearings. 179.5 - 179.4 is 0.0999999... in floats; the
+    guard must not read that as one stamped value (Summit 2026-12-03)."""
+    inv = [
+        _geo_inv("4249533594", category="PDP", xs=(1320.0,), az=179.5),
+        _geo_inv("4249533595", category="PDP", xs=(1980.0,), az=179.4),
+    ]
+    data = _sweep_data(inv=inv)
+    assert not [f for f in presend_sweep(data) if f.check == "azimuth_spread" and f.status == "fail"]
+
+
 def test_sweep_single_pdp_on_frame_azimuth_warns_only() -> None:
     """One PDP matching every planned row is only a warning: the frame
     azimuth can legitimately derive from a kept existing stick."""

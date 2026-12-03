@@ -769,6 +769,16 @@ def _axial_spread_deg(vals: Sequence[float]) -> float:
     return max(_axial_delta_deg(a, b) for a, b in itertools.combinations(vals, 2))
 
 
+def _one_stamped_azimuth(vals: Sequence[float]) -> bool:
+    """True when the bearings sit within AZIMUTH_SPREAD_MIN_DEG of each
+    other axially. Bearings persist at 0.1 deg, so two wells one step
+    apart (179.4 / 179.5) are two as-built values, not one stamp — but
+    their float difference is 0.0999999..., which a bare ``<`` reads as
+    under the threshold (Summit 2026-12-03: a two-well pad refused the
+    build). The spread is rounded before the comparison."""
+    return round(_axial_spread_deg(vals), 6) < AZIMUTH_SPREAD_MIN_DEG
+
+
 def _projected_offset_ft(
     heel_lon: float,
     heel_lat: float,
@@ -923,14 +933,14 @@ def _check_azimuth_spread(data: BlueOxExportData) -> list[SweepFinding]:
         if len(vals) < 2:
             continue
         n += 1
-        if len(pdp_vals) >= 2 and _axial_spread_deg(pdp_vals) < AZIMUTH_SPREAD_MIN_DEG:
+        if len(pdp_vals) >= 2 and _one_stamped_azimuth(pdp_vals):
             fails.append(
                 f"{dsu}: {len(pdp_vals)} PDP rows share one lateral_azimuth_deg "
                 f"(axial spread {_axial_spread_deg(pdp_vals):.3f}° < "
                 f"{AZIMUTH_SPREAD_MIN_DEG}°) — as-built bearings stamped with a "
                 "single value (toucan signature)"
             )
-        elif len(pdp_vals) == 1 and _axial_spread_deg(vals) < AZIMUTH_SPREAD_MIN_DEG:
+        elif len(pdp_vals) == 1 and _one_stamped_azimuth(vals):
             warns.append(
                 f"{dsu}: the unit's only PDP row carries the same "
                 "lateral_azimuth_deg as every planned row (axial spread < "
