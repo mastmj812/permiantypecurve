@@ -424,11 +424,15 @@ def _delivered_levels(data: BlueOxExportData) -> list[str]:
     return [lv for lv in BLUEOX_LEVEL_ORDER if lv == "P50" or lv in data.levels]
 
 
-def _validate(data: BlueOxExportData) -> None:
+def _validate(data: BlueOxExportData, *, workbook: bool = True) -> None:
+    """``workbook=False`` (the v2 GeoPackage drop, ``exports/blueox_gpkg``)
+    lifts the two Excel-only mechanics — the reserved filename stems and
+    the sheet-name rules on zone names (26-character cap, forbidden
+    characters, reserved sheet names). Every other gate is unchanged."""
     errors: list[str] = []
 
     filename = blueox_filename(data.codename, data.export_date).lower()
-    for stem in RESERVED_FILENAME_STEMS:
+    for stem in RESERVED_FILENAME_STEMS if workbook else ():
         # "curves" is the mandated stem; only flag the reserved ones.
         if stem in filename.replace("_curves_", "_"):
             errors.append(f"filename {filename!r} contains reserved stem {stem!r}")
@@ -451,7 +455,12 @@ def _validate(data: BlueOxExportData) -> None:
     seen_names: set[str] = set()
     levels = _delivered_levels(data)
     for z in data.zones:
-        zerr = _validate_zone_name(z.zone_name)
+        if workbook:
+            zerr = _validate_zone_name(z.zone_name)
+        elif not z.zone_name or z.zone_name != z.zone_name.strip():
+            zerr = f"zone name {z.zone_name!r} is empty or has leading/trailing spaces"
+        else:
+            zerr = None
         if zerr:
             errors.append(zerr)
         if z.zone_name.casefold() in seen_names:
