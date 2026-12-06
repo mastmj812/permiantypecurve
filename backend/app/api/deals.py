@@ -21,11 +21,13 @@ import math
 import re
 import uuid
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
 
+import shapely
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
@@ -68,6 +70,14 @@ from app.exports.blueox import (
     monthly_volumes_from_rates,
     refused_ratio_streams,
     water_basis_text,
+)
+from app.exports.blueox_gpkg import ContextWellMeta, GpkgContext
+from app.exports.blueox_gpkg_context import (
+    LandUnit,
+    analog_api10s,
+    build_gpkg_context,
+    context_api10s,
+    match_land_units,
 )
 from app.exports.blueox_notify import (
     block_reason,
@@ -135,6 +145,7 @@ from app.warehouse_client.narvi import (
     fetch_narvi_deal_sticks,
     fetch_narvi_dsu_frames,
     fetch_narvi_inventory,
+    fetch_narvi_scenario_aois,
     fetch_narvi_scenario_detail,
     fetch_narvi_scenarios,
     fetch_scenario_updated_at,
@@ -679,6 +690,9 @@ class BlueOxZoneSpec(BaseModel):
     # SCOPE — two zones may claim the same bench when their scopes are
     # disjoint (the west/east same-bench split on wide deals).
     benches: list[str] = Field(default_factory=list)
+    # v2 (.gpkg) only: the curve's ONE canonical bench. Needed only when
+    # `benches` spans more than one (WCA_1 + WCA_2); otherwise derived.
+    bench: str | None = Field(default=None, min_length=1, max_length=64)
     # Scenario scope: None or [] = ALL selected scenarios (the legacy
     # behavior — configs saved before this field validate untouched).
     # Otherwise the subset of narvi_selections whose wells this zone's
@@ -710,6 +724,12 @@ class NarviSelection(BaseModel):
     # scenario changed since — different inventory must not ship under
     # an unchanged drop structure without the user seeing it.
     pinned_updated_at: str | None = None
+    # v2 (.gpkg) only: Land's canonical unit_id (`U-…`) for this
+    # scenario's unit, stated by hand. Normally absent — the unit is
+    # matched to Land's `units` layer by outline overlap
+    # (exports/blueox_gpkg_context); this settles a unit that does not
+    # match (hand-drawn, or merged on our side).
+    unit_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class BlueOxExportRequest(BaseModel):
@@ -1490,6 +1510,79 @@ def _collect_blueox_data(
         dsu_meta=tuple(dsu_meta),
         novi_comparison=tuple(novi_comparison),
         novi_intel_vintage=novi_vintage,
+    )
+
+
+def _collect_gpkg_context(
+    session: Session,
+    req: BlueOxExportRequest,
+    data: BlueOxExportData,
+    land_units: Sequence[LandUnit],
+) -> GpkgContext:
+    """The v2 keys for an assembled drop: each referenced scenario's
+    outline matched to Land's units (a stated `unit_id` wins), plan =
+    scenario_id, bench from the zone's mapping, well headers and analog
+    basins from the wells table. Raises BlueOxContractError naming every
+    gap; nothing is inferred from a zone or scenario name."""
+    referenced = sorted(
+        {inv.dsu_id for z in data.zones for inv in z.inventory if inv.dsu_id}
+        | {inv.dsu_id for _a, inv in data.pdp_context_rows if inv.dsu_id}
+        | {f.dsu_id for f in data.dsu_meta}
+    )
+    by_dsu = {f"{s.deal_id}/{s.scenario_id}": s for s in req.narvi_selections}
+    pairs = [(by_dsu[d].deal_id, by_dsu[d].scenario_id) for d in referenced if d in by_dsu]
+    try:
+        with contextmanager(get_warehouse_session)() as wh:
+            aoi_wkb = fetch_narvi_scenario_aois(wh, pairs)
+    except Exception as exc:  # surface as a 422, not a 500
+        raise HTTPException(
+            status_code=422, detail=f"narvi unit outline fetch failed: {exc}"
+        ) from exc
+    stated = {d: s.unit_id for d, s in by_dsu.items() if s.unit_id and d in referenced}
+    aois = {d: shapely.from_wkb(w) for d, w in aoi_wkb.items()}
+    matches, errors = match_land_units(aois, land_units, stated)
+    errors.extend(
+        f"{d}: the scenario has no unit outline — state its unit_id"
+        for d in referenced
+        if d not in aois and d not in stated
+    )
+
+    ctx_apis = set(context_api10s(data))
+    apis = sorted(ctx_apis | set(analog_api10s(data)))
+    wells = (
+        session.execute(
+            select(
+                Well.api10,
+                Well.name,
+                Well.operator,
+                Well.first_prod_date,
+                Well.basin_blueox,
+                func.ST_X(Well.sh_geom),
+                func.ST_Y(Well.sh_geom),
+            ).where(Well.api10.in_(apis))
+        ).all()
+        if apis
+        else []
+    )
+    return build_gpkg_context(
+        data,
+        zone_benches={spec.zone_name or "": spec.benches for spec in req.zones},
+        stated_benches={spec.zone_name or "": spec.bench for spec in req.zones},
+        unit_matches=matches,
+        plan_ids={d: s.scenario_id for d, s in by_dsu.items()},
+        analog_basins={w[0]: w[4] for w in wells},
+        context_wells={
+            w[0]: ContextWellMeta(
+                well_name=w[1],
+                operator=w[2],
+                first_prod_date=w[3].isoformat() if w[3] is not None else None,
+                surface_lon=float(w[5]) if w[5] is not None else None,
+                surface_lat=float(w[6]) if w[6] is not None else None,
+            )
+            for w in wells
+            if w[0] in ctx_apis
+        },
+        errors=errors,
     )
 
 
