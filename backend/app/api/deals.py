@@ -147,7 +147,7 @@ from app.forecasting.fit import _stream_di_hi, detect_at_bound
 from app.forecasting.types import ForecastConfig
 from app.pdp import gpkg as pdp_gpkg
 from app.pdp.export import PdpExportError
-from app.pdp.service import PdpConfig, PdpConfigError
+from app.pdp.service import PdpConfigError
 from app.type_curves.aggregate import PERCENTILE_KEYS
 from app.type_curves.risking import apply_risking, is_risked, normalize_multipliers
 from app.warehouse_client.intel_forecast import (
@@ -2696,6 +2696,9 @@ class BlueOxPdpStatus(BaseModel):
     n_locked: int
     data_through: date | None
     vdr_id: str | None
+    n_monthly_wells: int = 0
+    n_monthly_skipped: int = 0
+    monthly_data_through: date | None = None
 
 
 class BlueOxUnitsResponse(BaseModel):
@@ -2735,6 +2738,9 @@ def get_blueox_units(
         n_locked=ps.n_locked,
         data_through=ps.data_through,
         vdr_id=ps.vdr_id,
+        n_monthly_wells=ps.n_monthly_wells,
+        n_monthly_skipped=ps.n_monthly_skipped,
+        monthly_data_through=ps.monthly_data_through,
     )
     if not deal.blueox_config:
         return BlueOxUnitsResponse(land_package=status, pdp=pdp, units=[], zones=[], ready=False)
@@ -2843,7 +2849,7 @@ def export_deal_blueox_gpkg(
                 ]
                 if inv.dsu_id in ctx.unit_keys
             }
-            pdp = pdp_gpkg.assemble_block(session, deal, PdpConfig.from_deal(deal), in_drop)
+            pdp = pdp_gpkg.assemble_block(session, deal, in_drop)
         content = build_blueox_gpkg(data, ctx, pdp)
     except (BlueOxContractError, PdpExportError, PdpConfigError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

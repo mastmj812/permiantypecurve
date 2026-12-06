@@ -23,3 +23,9 @@ export function canonicalBench(
   if (options.length === 1) return { bench: options[0] ?? null, needsStated: false, options };
   return { bench: null, needsStated: true, options };
 }
+
+// 1-yr secant effective decline of a hyperbolic from its NOMINAL Di
+// (per year): 1 - (1 + b*Di)^(-1/b); exponential at b = 0.
+export function effectiveDecline(diNominal: number, b: number): number {
+  return b > 1e-9 ? 1 - Math.pow(1 + b * diNominal, -1 / b) : 1 - Math.exp(-diNominal);
+}

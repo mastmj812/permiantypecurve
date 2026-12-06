@@ -537,6 +537,61 @@ export interface BlueOxPdpStatus {
   n_locked: number;
   data_through: string | null;
   vdr_id: string | null;
+  // forecast from public monthly data (wells with no daily forecast)
+  n_monthly_wells: number;
+  n_monthly_skipped: number;
+  monthly_data_through: string | null;
+}
+
+// PDP from public monthly production (deals with no seller data room).
+// One row per well in Land's well_interests, largest net oil rate first.
+export interface PdpMonthlyRow {
+  api10: string;
+  well_name: string | null;
+  operator: string | null;
+  basin: string | null;
+  bench: string | null;
+  status: "producing" | "shut_in" | "inactive" | "skipped";
+  skip_reason: string | null;
+  data_through: string | null;
+  nri: number | null;
+  wi: number | null;
+  oil_rate: number | null; // trailing 6-month calendar-day rate, bbl/d gross
+  net_oil_rate: number;
+  oil_anchor: number | null; // reported / fitted over the trailing 6 months
+  gas_anchor: number | null;
+  oil_di: number | null; // NOMINAL per year
+  oil_b: number | null;
+  remaining_oil: number | null;
+  remaining_gas: number | null;
+  has_water: boolean;
+  flags: string[];
+}
+
+export interface PdpMonthlySummary {
+  n_wells: number;
+  n_forecast: number;
+  by_status: Record<string, number>;
+  skip_reasons: Record<string, number>;
+  net_oil_rate: number;
+  gross_oil_rate: number;
+  top100_net_share: number | null;
+  median_oil_anchor: number | null;
+  n_anchor_flagged: number;
+  data_through: string | null;
+}
+
+export async function getPdpMonthly(
+  dealId: string,
+): Promise<{ summary: PdpMonthlySummary; rows: PdpMonthlyRow[] }> {
+  const r = await apiFetch(`/api/deals/${dealId}/pdp/monthly`);
+  if (!r.ok) throw new Error(`monthly PDP table failed: ${(await safeDetail(r)) ?? r.status}`);
+  return (await r.json()) as { summary: PdpMonthlySummary; rows: PdpMonthlyRow[] };
+}
+
+export async function runPdpMonthly(dealId: string): Promise<void> {
+  const r = await apiFetch(`/api/deals/${dealId}/pdp/monthly/run`, { method: "POST" });
+  if (!r.ok) throw new Error(`monthly PDP run failed: ${(await safeDetail(r)) ?? r.status}`);
 }
 
 export interface BlueOxUnitsResponse {

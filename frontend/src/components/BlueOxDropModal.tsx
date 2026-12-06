@@ -19,13 +19,17 @@ import {
   type BlueOxUnitsResponse,
   type DealSummary,
   type NarviScenario,
+  type PdpMonthlyRow,
+  type PdpMonthlySummary,
   downloadBlueOxExport,
   downloadBlueOxGpkg,
   getBlueOxConfig,
   getBlueOxUnits,
+  getPdpMonthly,
   listNarviScenarios,
   putBlueOxConfig,
   putLandPackage,
+  runPdpMonthly,
 } from "../api/deals";
 import { type TypeCurveSummary, listTypeCurves } from "../api/typeCurves";
 import { defaultZoneName, zoneNameError } from "../api/zoneName";
@@ -35,7 +39,7 @@ import {
   liveScopeRefs,
   pruneZoneScopes,
 } from "../map/blueoxScope";
-import { canonicalBench } from "../map/blueoxV2";
+import { canonicalBench, effectiveDecline } from "../map/blueoxV2";
 import { codeRank } from "../map/formations";
 import { scenarioMatches, searchTerms } from "../map/scenarioSearch";
 import { BlueOxNotifyPanel } from "./BlueOxNotifyPanel";
@@ -111,7 +115,7 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
   const [scenariosLoaded, setScenariosLoaded] = useState(false);
   const [scenarioError, setScenarioError] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
-  const [busy, setBusy] = useState<"load" | "save" | "export" | "gpkg" | "land" | null>("load");
+  const [busy, setBusy] = useState<"load" | "save" | "export" | "gpkg" | "land" | "pdpm" | null>("load");
   // v2 (.gpkg) review: Land package on the deal + the Land unit each
   // SAVED selection resolves to. A warehouse round-trip, loaded apart
   // from the form; reloaded after a save and after a Land upload.
@@ -120,6 +124,8 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
   // Carry the PDP tab's forecasts as valued PDP rows. null = not chosen
   // yet: follows the default (on only when every well-stream is locked).
   const [includePdp, setIncludePdp] = useState<boolean | null>(null);
+  // Monthly PDP review table (loaded on demand; null = not opened).
+  const [pdpm, setPdpm] = useState<{ summary: PdpMonthlySummary; rows: PdpMonthlyRow[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   // Zone index whose scenario-scope picker is expanded (null = none).
@@ -246,13 +252,35 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
     }
   };
 
+  const loadPdpMonthly = async () => {
+    try {
+      setPdpm(await getPdpMonthly(deal.id));
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const onRunPdpMonthly = async () => {
+    setBusy("pdpm");
+    setError(null);
+    try {
+      await runPdpMonthly(deal.id);
+      await Promise.all([reloadV2(), loadPdpMonthly()]);
+      setNotice("monthly PDP forecast run — review the table before including it");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const onExportGpkg = async (allowStale = false) => {
     setBusy("gpkg");
     setError(null);
     try {
       const filename = await downloadBlueOxGpkg(deal.id, { allowStale, includePdp: withPdp });
       setNotice(
-        `exported ${filename} (v2${withPdp ? `, ${pdp?.n_wells ?? 0} PDP forecasts` : ", no PDP forecasts"})`
+        `exported ${filename} (v2${withPdp ? `, ${pdpTotal} PDP forecasts` : ", no PDP forecasts"})`
         + " — not logged for Notify; the workbook stays the governing drop",
       );
     } catch (e) {
@@ -504,7 +532,11 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
   const land = v2?.land_package ?? null;
   const pdp = v2?.pdp ?? null;
   const pdpAllLocked = !!pdp && pdp.n_streams > 0 && pdp.n_locked === pdp.n_streams;
-  const withPdp = !!pdp && pdp.n_wells > 0 && (includePdp ?? pdpAllLocked);
+  const pdpTotal = (pdp?.n_wells ?? 0) + (pdp?.n_monthly_wells ?? 0);
+  // Default on only for an all-locked daily set with no machine (monthly)
+  // forecasts riding along; anything else is the engineer's explicit tick.
+  const withPdp =
+    pdpTotal > 0 && (includePdp ?? (pdpAllLocked && (pdp?.n_monthly_wells ?? 0) === 0));
   const setSelectionUnit = (dealId: string, scenarioId: string, unitId: string) =>
     edit({
       narvi_selections: cfg.narvi_selections.map((x) =>
@@ -911,19 +943,106 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
             </label>
             {busy === "land" && <span className="muted"> storing…</span>}
           </div>
-          {pdp && pdp.n_wells > 0 && (
+          {pdp && land?.present && (
+            <div style={{ fontSize: 14, marginBottom: 6 }}>
+              <span title="for deals with no seller data room: the standard monthly fit per stream, scaled to the reported volume of the trailing 6 months. A portfolio method - unbiased in total, wide per well.">
+                PDP from public monthly data:{" "}
+                {pdp.n_monthly_wells + pdp.n_monthly_skipped > 0
+                  ? `${pdp.n_monthly_wells} wells forecast, ${pdp.n_monthly_skipped} not forecast`
+                    + (pdp.monthly_data_through ? ` · data through ${pdp.monthly_data_through.slice(0, 7)}` : "")
+                  : `not run (${land.n_well_interest_wells ?? 0} wells in Land's well_interests)`}
+              </span>{" "}
+              <button type="button" className="link-btn" disabled={busy !== null}
+                title="fits every well in Land's well_interests from warehouse monthly production and REPLACES this deal's monthly PDP rows (takes a few minutes)"
+                onClick={() => void onRunPdpMonthly()}>
+                {busy === "pdpm" ? "running… (a few minutes)" : "run"}
+              </button>
+              {pdp.n_monthly_wells + pdp.n_monthly_skipped > 0 && (
+                <button type="button" className="link-btn" style={{ marginLeft: 8 }}
+                  onClick={() => (pdpm ? setPdpm(null) : void loadPdpMonthly())}>
+                  {pdpm ? "hide table" : "review table"}
+                </button>
+              )}
+            </div>
+          )}
+          {pdpm && (
+            <div style={{ fontSize: 13, marginBottom: 8 }}>
+              <div style={{ marginBottom: 4 }}>
+                {pdpm.summary.n_forecast} of {pdpm.summary.n_wells} interest wells forecast ·
+                gross {Math.round(pdpm.summary.gross_oil_rate).toLocaleString()} bbl/d ·
+                net {pdpm.summary.net_oil_rate.toFixed(1)} bbl/d (trailing 6 months, calendar-day)
+                {pdpm.summary.top100_net_share != null
+                  && ` · top 100 = ${Math.round(pdpm.summary.top100_net_share * 100)}% of net`}
+                {pdpm.summary.median_oil_anchor != null
+                  && ` · median anchor ${pdpm.summary.median_oil_anchor.toFixed(2)}`}
+                {" "}· {pdpm.summary.n_anchor_flagged} flagged on anchor
+                <div className="muted">
+                  {Object.entries(pdpm.summary.by_status).map(([k, n]) => `${k} ${n}`).join(" · ")}
+                  {Object.keys(pdpm.summary.skip_reasons).length > 0 && " — not forecast: "}
+                  {Object.entries(pdpm.summary.skip_reasons).map(([k, n]) => `${k} (${n})`).join("; ")}
+                </div>
+              </div>
+              <div style={{ maxHeight: 260, overflowY: "auto", border: "1px solid var(--line, #e5e7eb)" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                  <thead>
+                    <tr style={{ textAlign: "left" }}>
+                      <th>well</th><th>bench</th><th>status</th><th>NRI</th>
+                      <th title="trailing 6-month calendar-day oil rate, gross">oil bbl/d</th>
+                      <th title="gross rate x NRI">net bbl/d</th>
+                      <th title="reported / fitted volume over the trailing 6 months - the scale applied to the fit">anchor</th>
+                      <th title="fitted Di, NOMINAL per year (1-yr effective in brackets), from the stream's own peak">Di</th>
+                      <th title="remaining gross oil, Mbbl (raw technical, 50-yr horizon)">rem. Mbbl</th>
+                      <th>flags</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {pdpm.rows.slice(0, 100).map((r) => (
+                      <tr key={r.api10} title={`${r.api10} · ${r.operator ?? ""}`}>
+                        <td>{r.well_name ?? r.api10}</td>
+                        <td>{r.bench ?? ""}</td>
+                        <td>{r.status === "skipped" ? `not forecast: ${r.skip_reason ?? ""}` : r.status}</td>
+                        <td>{r.nri != null ? `${(r.nri * 100).toFixed(3)}%` : ""}</td>
+                        <td>{r.oil_rate != null ? Math.round(r.oil_rate) : ""}</td>
+                        <td>{r.net_oil_rate > 0 ? r.net_oil_rate.toFixed(2) : ""}</td>
+                        <td style={r.flags.some((f) => f.startsWith("oil:anchor_")) ? { color: "#b45309", fontWeight: 600 } : undefined}>
+                          {r.oil_anchor != null ? r.oil_anchor.toFixed(2) : ""}
+                        </td>
+                        <td>
+                          {r.oil_di != null
+                            ? `${r.oil_di.toFixed(2)} (${Math.round(effectiveDecline(r.oil_di, r.oil_b ?? 1) * 100)}%)`
+                            : ""}
+                        </td>
+                        <td>{r.remaining_oil != null ? (r.remaining_oil / 1000).toFixed(1) : ""}</td>
+                        <td className="muted">{r.flags.join(", ")}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="muted">
+                top {Math.min(100, pdpm.rows.length)} of {pdpm.rows.length} by net oil rate
+              </div>
+            </div>
+          )}
+          {pdp && pdpTotal > 0 && (
             <label style={{ display: "block", fontSize: 14, marginBottom: 6 }}
-              title="adds the PDP tab's forecasts as valued PDP rows (forecast months only, from the month after each well's last reported day). Their presence is what makes Blue Ox value those wells.">
+              title="adds PDP forecasts as valued PDP rows (forecast months only). Their presence is what makes Blue Ox value those wells. A well forecast from seller daily data always wins over its monthly forecast.">
               <input type="checkbox" checked={withPdp}
                 onChange={(e) => setIncludePdp(e.target.checked)} />
-              {" "}include PDP forecasts — {pdp.n_wells} wells from the PDP tab
-              <span className={pdpAllLocked ? "muted" : undefined}
-                style={pdpAllLocked ? undefined : { color: "#b45309", fontWeight: 600 }}>
-                {" "}· {pdp.n_locked} of {pdp.n_streams} well-streams locked
-              </span>
-              <span className="muted">
-                {pdp.data_through ? ` · seller data through ${pdp.data_through}` : ""}
-              </span>
+              {" "}include PDP forecasts — {pdpTotal} wells
+              {pdp.n_wells > 0 && (
+                <span className={pdpAllLocked ? "muted" : undefined}
+                  style={pdpAllLocked ? undefined : { color: "#b45309", fontWeight: 600 }}>
+                  {" "}· {pdp.n_wells} from seller daily data ({pdp.n_locked} of {pdp.n_streams}
+                  {" "}well-streams locked{pdp.data_through ? `, through ${pdp.data_through}` : ""})
+                </span>
+              )}
+              {pdp.n_monthly_wells > 0 && (
+                <span className="muted">
+                  {" "}· {pdp.n_monthly_wells} from public monthly data (machine forecast, not
+                  reviewed per well)
+                </span>
+              )}
             </label>
           )}
           {cfg.narvi_selections.length > 0 && (

@@ -26,6 +26,7 @@ from app.exports.blueox import BlueOxContractError
 from app.exports.blueox_gpkg import PdpBlock
 from app.exports.blueox_gpkg_context import land_package_summary
 from app.main import app
+from app.pdp.export import PdpExportError
 from tests.test_blueox_gpkg import _fixture, _pdp_well
 from tests.test_blueox_gpkg_context import UNIT_A, UNIT_B, _gp
 
@@ -182,6 +183,9 @@ def test_unit_review_names_each_scenarios_land_unit(
         "n_locked": 0,
         "data_through": None,
         "vdr_id": None,
+        "n_monthly_wells": 0,
+        "n_monthly_skipped": 0,
+        "monthly_data_through": None,
     }
     assert body["units"] == []
     # zone benches resolve from config alone, Land file or not
@@ -281,8 +285,8 @@ def test_pdp_forecasts_ride_only_when_asked(
     )
     seen: dict[str, Any] = {}
 
-    def _assemble(_s: Any, _deal: Any, cfg: Any, in_drop: Any) -> PdpBlock:
-        seen["vdr"], seen["in_drop"] = cfg.vdr_id, in_drop
+    def _assemble(_s: Any, _deal: Any, in_drop: Any) -> PdpBlock:
+        seen["in_drop"] = in_drop
         return block
 
     def _post(qs: str = "") -> Any:
@@ -307,10 +311,18 @@ def test_pdp_forecasts_ride_only_when_asked(
     assert r.status_code == 200 and _count(r.content) == 0 and not seen
     r = _post("?include_pdp=true")
     assert r.status_code == 200, r.text
-    assert _count(r.content) == 1 and seen["vdr"] == "alchemist_vdr"
+    assert _count(r.content) == 1
     # the drop's own context producers hand their Land unit to the PDP rows
     assert seen["in_drop"]["3002541359"][0] == "U-0000010363"
 
-    store.deal.pdp_config = None
-    r = _post("?include_pdp=true")
-    assert r.status_code == 422 and "pdp_config.vdr_id" in r.json()["detail"]
+    with (
+        patch("app.api.deals._scenario_status", return_value=[]),
+        patch("app.api.deals._collect_blueox_data", return_value=data),
+        patch("app.api.deals._collect_gpkg_context", return_value=ctx),
+        patch(
+            "app.api.deals.pdp_gpkg.assemble_block",
+            side_effect=PdpExportError("no PDP forecasts for this deal"),
+        ),
+    ):
+        r = client.post(f"{_URL}/blueox-export.gpkg?include_pdp=true")
+    assert r.status_code == 422 and "no PDP forecasts" in r.json()["detail"]

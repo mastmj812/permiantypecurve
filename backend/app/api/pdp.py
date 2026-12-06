@@ -35,6 +35,7 @@ from app.db.session import get_session
 from app.exports.blueox import XLSX_MEDIA_TYPE, BlueOxContractError
 from app.exports.blueox_pdp import build_pdp_workbook, pdp_filename
 from app.pdp import export as pdp_export
+from app.pdp import monthly as pdp_monthly
 from app.pdp import service
 from app.warehouse_client.session import get_warehouse_session
 from app.warehouse_client.vdr import fetch_vdr_sources
@@ -366,6 +367,31 @@ def download_pdp_export(deal_id: uuid.UUID, session: Session = Depends(get_sessi
         media_type=XLSX_MEDIA_TYPE,
         headers={"Content-Disposition": f'attachment; filename="{name}"'},
     )
+
+
+# ---------------------------------------------------------------------------
+# PDP from public MONTHLY production — deals with no seller data room.
+# Scope = the wells in the stored Land package's well_interests. Method:
+# app/forecasting/pdp_monthly.py. A run REPLACES the deal's rows.
+# ---------------------------------------------------------------------------
+
+
+@router.post("/deals/{deal_id}/pdp/monthly/run")
+def run_pdp_monthly(deal_id: uuid.UUID, session: Session = Depends(get_session)) -> dict[str, Any]:
+    deal = _deal(session, deal_id)
+    try:
+        return pdp_monthly.run(session, deal)
+    except (pdp_monthly.PdpMonthlyError, BlueOxContractError) as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@router.get("/deals/{deal_id}/pdp/monthly")
+def list_pdp_monthly(deal_id: uuid.UUID, session: Session = Depends(get_session)) -> dict[str, Any]:
+    """The review table: one row per interest well, largest net oil rate
+    first, with its anchor ratio, flags or skip reason."""
+    deal = _deal(session, deal_id)
+    rows = pdp_monthly.review_rows(session, deal)
+    return {"summary": pdp_monthly.summarize(rows), "rows": rows}
 
 
 class LockRequest(BaseModel):

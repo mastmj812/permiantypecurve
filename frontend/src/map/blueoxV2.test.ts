@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { benchCode, canonicalBench } from "./blueoxV2";
+import { benchCode, canonicalBench, effectiveDecline } from "./blueoxV2";
 
 describe("canonicalBench", () => {
   it("strips the bimodal _b twin", () => {
@@ -24,5 +24,13 @@ describe("canonicalBench", () => {
   it("no mapped bench needs one stated", () => {
     expect(canonicalBench([], null).needsStated).toBe(true);
     expect(canonicalBench([], "JM").bench).toBe("JM");
+  });
+});
+
+describe("effectiveDecline", () => {
+  it("turns nominal Di into the 1-yr effective decline", () => {
+    expect(effectiveDecline(3.0, 1.0)).toBeCloseTo(0.75, 6); // Di 3.0/yr at b = 1
+    expect(effectiveDecline(1.6, 1.0)).toBeCloseTo(0.6154, 4);
+    expect(effectiveDecline(0.08, 0)).toBeCloseTo(1 - Math.exp(-0.08), 9);
   });
 });
