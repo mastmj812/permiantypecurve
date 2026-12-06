@@ -117,6 +117,9 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
   // from the form; reloaded after a save and after a Land upload.
   const [v2, setV2] = useState<BlueOxUnitsResponse | null>(null);
   const [v2Error, setV2Error] = useState<string | null>(null);
+  // Carry the PDP tab's forecasts as valued PDP rows. null = not chosen
+  // yet: follows the default (on only when every well-stream is locked).
+  const [includePdp, setIncludePdp] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   // Zone index whose scenario-scope picker is expanded (null = none).
@@ -247,8 +250,11 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
     setBusy("gpkg");
     setError(null);
     try {
-      const filename = await downloadBlueOxGpkg(deal.id, { allowStale });
-      setNotice(`exported ${filename} (v2) — not logged for Notify; the workbook stays the governing drop`);
+      const filename = await downloadBlueOxGpkg(deal.id, { allowStale, includePdp: withPdp });
+      setNotice(
+        `exported ${filename} (v2${withPdp ? `, ${pdp?.n_wells ?? 0} PDP forecasts` : ", no PDP forecasts"})`
+        + " — not logged for Notify; the workbook stays the governing drop",
+      );
     } catch (e) {
       if (e instanceof BlueOxStaleError) {
         const go = window.confirm(
@@ -496,6 +502,9 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
     (v2?.units ?? []).map((u) => [pairKey(u.deal_id, u.scenario_id), u] as const),
   );
   const land = v2?.land_package ?? null;
+  const pdp = v2?.pdp ?? null;
+  const pdpAllLocked = !!pdp && pdp.n_streams > 0 && pdp.n_locked === pdp.n_streams;
+  const withPdp = !!pdp && pdp.n_wells > 0 && (includePdp ?? pdpAllLocked);
   const setSelectionUnit = (dealId: string, scenarioId: string, unitId: string) =>
     edit({
       narvi_selections: cfg.narvi_selections.map((x) =>
@@ -902,6 +911,21 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
             </label>
             {busy === "land" && <span className="muted"> storing…</span>}
           </div>
+          {pdp && pdp.n_wells > 0 && (
+            <label style={{ display: "block", fontSize: 14, marginBottom: 6 }}
+              title="adds the PDP tab's forecasts as valued PDP rows (forecast months only, from the month after each well's last reported day). Their presence is what makes Blue Ox value those wells.">
+              <input type="checkbox" checked={withPdp}
+                onChange={(e) => setIncludePdp(e.target.checked)} />
+              {" "}include PDP forecasts — {pdp.n_wells} wells from the PDP tab
+              <span className={pdpAllLocked ? "muted" : undefined}
+                style={pdpAllLocked ? undefined : { color: "#b45309", fontWeight: 600 }}>
+                {" "}· {pdp.n_locked} of {pdp.n_streams} well-streams locked
+              </span>
+              <span className="muted">
+                {pdp.data_through ? ` · seller data through ${pdp.data_through}` : ""}
+              </span>
+            </label>
+          )}
           {cfg.narvi_selections.length > 0 && (
             <table style={{ width: "100%", fontSize: 14, borderCollapse: "collapse" }}>
               <thead>

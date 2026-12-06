@@ -23,9 +23,10 @@ from app.api.auth import get_current_user
 from app.db.models import Deal, DealLandPackage
 from app.db.session import get_session
 from app.exports.blueox import BlueOxContractError
+from app.exports.blueox_gpkg import PdpBlock
 from app.exports.blueox_gpkg_context import land_package_summary
 from app.main import app
-from tests.test_blueox_gpkg import _fixture
+from tests.test_blueox_gpkg import _fixture, _pdp_well
 from tests.test_blueox_gpkg_context import UNIT_A, UNIT_B, _gp
 
 _DEAL_ID = uuid.uuid4()
@@ -97,10 +98,13 @@ class _Store:
     """session.get() over a Deal and an optional Land package."""
 
     def __init__(self, config: dict[str, Any] | None = None, pkg: Any = None) -> None:
-        self.deal = SimpleNamespace(id=_DEAL_ID, name="Summit", blueox_config=config)
+        self.deal = SimpleNamespace(
+            id=_DEAL_ID, name="Summit", blueox_config=config, pdp_config=None
+        )
         self.pkg = pkg
         self.session = MagicMock()
         self.session.get.side_effect = self._get
+        self.session.execute.return_value.all.return_value = []  # no PDP forecasts
         self.session.add.side_effect = lambda row: setattr(self, "pkg", row)
         self.session.delete.side_effect = lambda _row: setattr(self, "pkg", None)
 
@@ -172,6 +176,13 @@ def test_unit_review_names_each_scenarios_land_unit(
     store.deal.blueox_config = _CONFIG
     body = client.get(f"{_URL}/blueox-units").json()
     assert body["land_package"]["present"] is False and body["ready"] is False
+    assert body["pdp"] == {
+        "n_wells": 0,
+        "n_streams": 0,
+        "n_locked": 0,
+        "data_through": None,
+        "vdr_id": None,
+    }
     assert body["units"] == []
     # zone benches resolve from config alone, Land file or not
     assert [(z["zone_name"], z["bench"]) for z in body["zones"]] == [
@@ -255,3 +266,51 @@ def test_gpkg_export_is_named_for_lands_codename_and_not_logged(
     ):
         r = client.post(f"{_URL}/blueox-export.gpkg")
     assert r.status_code == 422 and "no Land unit matches" in r.json()["detail"]
+
+
+def test_pdp_forecasts_ride_only_when_asked(
+    client: TestClient, store: _Store, tmp_path: Path
+) -> None:
+    store.deal.blueox_config = _CONFIG
+    store.deal.pdp_config = {"vdr_id": "alchemist_vdr"}
+    store.pkg = _pkg(_land_blob(tmp_path))
+    data, ctx = _fixture()
+    block = PdpBlock(
+        wells=(_pdp_well("4230112345"),),
+        manifest=(("pdp_forecast_wells", "1"),),
+    )
+    seen: dict[str, Any] = {}
+
+    def _assemble(_s: Any, _deal: Any, cfg: Any, in_drop: Any) -> PdpBlock:
+        seen["vdr"], seen["in_drop"] = cfg.vdr_id, in_drop
+        return block
+
+    def _post(qs: str = "") -> Any:
+        with (
+            patch("app.api.deals._scenario_status", return_value=[]),
+            patch("app.api.deals._collect_blueox_data", return_value=data),
+            patch("app.api.deals._collect_gpkg_context", return_value=ctx),
+            patch("app.api.deals.pdp_gpkg.assemble_block", side_effect=_assemble),
+        ):
+            return client.post(f"{_URL}/blueox-export.gpkg{qs}")
+
+    def _count(content: bytes) -> int:
+        path = tmp_path / "out.gpkg"
+        path.write_bytes(content)
+        conn = sqlite3.connect(path)
+        try:
+            return int(conn.execute("SELECT count(*) FROM pdp_forecast_catalog").fetchone()[0])
+        finally:
+            conn.close()
+
+    r = _post()
+    assert r.status_code == 200 and _count(r.content) == 0 and not seen
+    r = _post("?include_pdp=true")
+    assert r.status_code == 200, r.text
+    assert _count(r.content) == 1 and seen["vdr"] == "alchemist_vdr"
+    # the drop's own context producers hand their Land unit to the PDP rows
+    assert seen["in_drop"]["3002541359"][0] == "U-0000010363"
+
+    store.deal.pdp_config = None
+    r = _post("?include_pdp=true")
+    assert r.status_code == 422 and "pdp_config.vdr_id" in r.json()["detail"]

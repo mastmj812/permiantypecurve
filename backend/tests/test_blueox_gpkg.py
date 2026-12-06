@@ -29,6 +29,8 @@ from app.exports.blueox_gpkg import (
     SCHEMA_VERSION,
     ContextWellMeta,
     GpkgContext,
+    PdpBlock,
+    PdpForecastWell,
     UnitKey,
     ZoneKey,
     blueox_gpkg_filename,
@@ -360,4 +362,118 @@ def test_v1_gates_still_apply_and_the_tab_cap_is_gone() -> None:
     with pytest.raises(BlueOxContractError, match="not strictly ascending"):
         build_blueox_gpkg(
             replace(data, zones=[replace(data.zones[0], volumes=bad), data.zones[1]]), ctx
+        )
+
+
+# ---------------- valued PDP forecasts ----------------
+
+
+def _pdp_well(api10: str, **over: Any) -> PdpForecastWell:
+    base: dict[str, Any] = {
+        "api10": api10,
+        "well_name": "SHERIDAN 27A UNIT 73H",
+        "operator": "Diamondback",
+        "basin": "midland",
+        "bench": "WCA_1",
+        "forecast_start_month": "2026-11",
+        "oil_bbl": (3000.0, 2900.5, 2801.25),
+        "gas_mcf": (9000.0, 8800.0, 8600.0),
+        "water_bbl": (6000.0, 5900.0, 5800.0),
+        "status": "producing",
+        "data_through_month": "2026-10",
+        "volume_source": "seller_daily",
+        "downtime_applied": True,
+        "unit_id": "U-0000058226",
+        "state": "TX",
+        "producing_lateral_ft": 10_150.0,
+    }
+    base.update(over)
+    return PdpForecastWell(**base)
+
+
+def test_pdp_tables_are_empty_unless_a_block_is_given(tmp_path: Path) -> None:
+    data, ctx = _fixture()
+    conn = _open(tmp_path, data, ctx)
+    assert conn.execute("SELECT count(*) FROM pdp_forecast_catalog").fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM pdp_forecast_monthly").fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM manifest WHERE key LIKE 'pdp%'").fetchone()[0] == 0
+
+
+def test_pdp_forecasts_are_forecast_only_months_that_tie(tmp_path: Path) -> None:
+    data, ctx = _fixture()
+    block = PdpBlock(
+        wells=(
+            _pdp_well(
+                "4232912346",
+                water_bbl=None,
+                status="shut_in",
+                unit_id=None,
+                oil_bbl=(0.0,),
+                gas_mcf=(0.0,),
+            ),
+            _pdp_well("4232912345"),
+        ),
+        manifest=(("pdp_forecast_wells", "2"), ("pdp_review_status", "5 of 5 well-streams locked")),
+    )
+    path = tmp_path / "pdp.gpkg"
+    path.write_bytes(build_blueox_gpkg(data, ctx, block))
+    conn = sqlite3.connect(path)
+    cat = conn.execute(
+        "SELECT api10, forecast_start_month, eur_oil_bbl, eur_gas_mcf, status, data_through_month,"
+        " volume_source, downtime_applied, curve_id, unit_id FROM pdp_forecast_catalog ORDER BY 1"
+    ).fetchall()
+    assert cat[0] == (
+        "4232912345",
+        "2026-11",
+        8701.75,
+        26400.0,
+        "producing",
+        "2026-10",
+        "seller_daily",
+        1,
+        None,
+        "U-0000058226",
+    )
+    assert cat[1][:5] == ("4232912346", "2026-11", 0.0, 0.0, "shut_in") and cat[1][9] is None
+    rows = conn.execute(
+        "SELECT month_idx, oil_bbl, gas_mcf, ngl_bbl, water_bbl FROM pdp_forecast_monthly"
+        " WHERE api10 = '4232912345' ORDER BY 1"
+    ).fetchall()
+    assert rows == [
+        (1, 3000.0, 9000.0, 0.0, 6000.0),
+        (2, 2900.5, 8800.0, 0.0, 5900.0),
+        (3, 2801.25, 8600.0, 0.0, 5800.0),
+    ]
+    # water not forecast -> NULL, never a zero
+    assert conn.execute(
+        "SELECT water_bbl FROM pdp_forecast_monthly WHERE api10 = '4232912346'"
+    ).fetchall() == [(None,)]
+    assert dict(conn.execute("SELECT key, value FROM manifest WHERE key LIKE 'pdp%'")) == {
+        "pdp_forecast_wells": "2",
+        "pdp_review_status": "5 of 5 well-streams locked",
+    }
+
+
+@pytest.mark.parametrize(
+    ("over", "msg"),
+    [
+        ({"api10": "42329"}, "api10 must be 10 digits"),
+        ({"basin": "cbp"}, "basin 'cbp'"),
+        ({"status": "duc"}, "status 'duc'"),
+        ({"volume_source": "novi"}, "volume_source"),
+        ({"forecast_start_month": "2026-13"}, "forecast_start_month must be YYYY-MM"),
+        ({"gas_mcf": (1.0,)}, "same number of months"),
+        ({"oil_bbl": (1.0, -2.0, 3.0)}, "finite and >= 0"),
+        ({"operator": " "}, "operator and bench are required"),
+    ],
+)
+def test_pdp_refusals(over: dict[str, Any], msg: str) -> None:
+    data, ctx = _fixture()
+    with pytest.raises(BlueOxContractError, match=msg):
+        build_blueox_gpkg(
+            data, ctx, PdpBlock(wells=(_pdp_well(**{"api10": "4232912345", **over}),))
+        )
+    with pytest.raises(BlueOxContractError, match="listed twice"):
+        build_blueox_gpkg(
+            data, ctx, PdpBlock(wells=(_pdp_well("4232912345"), _pdp_well("4232912345")))
         )

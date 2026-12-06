@@ -530,8 +530,18 @@ export interface BlueOxUnitRow {
   candidates: { unit_id: string; overlap: number }[];
 }
 
+// The deal's PDP-tab forecasts, as the v2 file would carry them.
+export interface BlueOxPdpStatus {
+  n_wells: number;
+  n_streams: number;
+  n_locked: number;
+  data_through: string | null;
+  vdr_id: string | null;
+}
+
 export interface BlueOxUnitsResponse {
   land_package: LandPackageStatus;
+  pdp: BlueOxPdpStatus;
   units: BlueOxUnitRow[];
   zones: { zone_name: string | null; bench: string | null; problem: string | null }[];
   ready: boolean;
@@ -558,9 +568,12 @@ export async function putLandPackage(dealId: string, file: File): Promise<LandPa
 
 export async function downloadBlueOxGpkg(
   dealId: string,
-  opts: { allowStale?: boolean } = {},
+  opts: { allowStale?: boolean; includePdp?: boolean } = {},
 ): Promise<string> {
-  const qs = opts.allowStale ? "?allow_stale=true" : "";
+  const params = new URLSearchParams();
+  if (opts.allowStale) params.set("allow_stale", "true");
+  if (opts.includePdp) params.set("include_pdp", "true");
+  const qs = params.size > 0 ? `?${params.toString()}` : "";
   const r = await apiFetch(`/api/deals/${dealId}/blueox-export.gpkg${qs}`, {
     method: "POST",
   });

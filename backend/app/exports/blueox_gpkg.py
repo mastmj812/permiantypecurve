@@ -43,6 +43,7 @@ XY envelope).
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -131,6 +132,148 @@ class GpkgContext:
     zone_keys: Mapping[str, ZoneKey]  # zone_name -> (basin, bench)
     unit_keys: Mapping[str, UnitKey]  # dsu_id -> Land unit + plan
     context_wells: Mapping[str, ContextWellMeta] = field(default_factory=dict)  # api10 ->
+
+
+# Valued-PDP statuses this writer emits. The contract's fifth, `duc`
+# (a curve-keyed row with no monthly volumes), has no source on our
+# side yet and is refused rather than guessed.
+PDP_STATUSES: frozenset[str] = frozenset({"producing", "shut_in", "pdnp", "inactive"})
+PDP_VOLUME_SOURCES: frozenset[str] = frozenset({"seller_daily", "public_monthly", "mixed"})
+_YM_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+@dataclass(frozen=True)
+class PdpForecastWell:
+    """One valued existing producer: a catalog row + its forecast-only
+    monthly volumes (gross 8/8ths wellhead, month 1 =
+    ``forecast_start_month``; never historical actuals).
+    ``water_bbl`` None = water not forecast. Header and stick fields are
+    optional display facts."""
+
+    api10: str
+    well_name: str
+    operator: str
+    basin: str
+    bench: str
+    forecast_start_month: str  # "YYYY-MM"
+    oil_bbl: Sequence[float]
+    gas_mcf: Sequence[float]
+    water_bbl: Sequence[float] | None
+    status: str
+    data_through_month: str | None
+    volume_source: str
+    downtime_applied: bool
+    unit_id: str | None = None
+    county: str | None = None
+    state: str | None = None
+    landing_tvd_ft: float | None = None
+    producing_lateral_ft: float | None = None
+    drilled_lateral_ft: float | None = None
+    gunbarrel_offset_ft: float | None = None
+    gunbarrel_offset_b_ft: float | None = None
+    lateral_azimuth_deg: float | None = None
+    surface_lon: float | None = None
+    surface_lat: float | None = None
+    heel_lon: float | None = None
+    heel_lat: float | None = None
+    toe_lon: float | None = None
+    toe_lat: float | None = None
+    wellstick_wkt: str | None = None
+
+
+@dataclass(frozen=True)
+class PdpBlock:
+    """The drop's valued PDP forecasts + the manifest lines that declare
+    their basis (method, uptime, review status). Empty = the two PDP
+    tables are written with no rows, which the receiver reads as "no
+    Engineering PDP forecast"."""
+
+    wells: Sequence[PdpForecastWell] = ()
+    manifest: Sequence[tuple[str, str]] = ()
+
+
+def _validate_pdp(pdp: PdpBlock) -> None:
+    errors: list[str] = []
+    seen: set[str] = set()
+    for w in pdp.wells:
+        where = f"pdp forecast {w.api10!r}"
+        if not _API10_RE.match(w.api10):
+            errors.append(f"{where}: api10 must be 10 digits")
+            continue
+        if w.api10 in seen:
+            errors.append(f"{where}: listed twice")
+        seen.add(w.api10)
+        if not w.well_name.strip() or not w.operator.strip() or not w.bench.strip():
+            errors.append(f"{where}: well_name, operator and bench are required")
+        if w.basin not in VALID_BASINS:
+            errors.append(f"{where}: basin {w.basin!r} must be one of {sorted(VALID_BASINS)}")
+        if w.status not in PDP_STATUSES:
+            errors.append(f"{where}: status {w.status!r} must be one of {sorted(PDP_STATUSES)}")
+        if w.volume_source not in PDP_VOLUME_SOURCES:
+            errors.append(f"{where}: volume_source {w.volume_source!r} is not a contract value")
+        if not _YM_RE.match(w.forecast_start_month):
+            errors.append(f"{where}: forecast_start_month must be YYYY-MM")
+        if w.data_through_month is not None and not _YM_RE.match(w.data_through_month):
+            errors.append(f"{where}: data_through_month must be YYYY-MM")
+        n = len(w.oil_bbl)
+        if n < 1 or len(w.gas_mcf) != n or (w.water_bbl is not None and len(w.water_bbl) != n):
+            errors.append(f"{where}: oil, gas and water need the same number of months (>= 1)")
+            continue
+        vols = [*w.oil_bbl, *w.gas_mcf, *(w.water_bbl or ())]
+        if any(v is None or not math.isfinite(float(v)) or float(v) < 0 for v in vols):
+            errors.append(f"{where}: monthly volumes must be finite and >= 0")
+    if errors:
+        raise BlueOxContractError("; ".join(errors))
+
+
+def _pdp_rows(pdp: PdpBlock) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+    catalog: list[tuple[Any, ...]] = []
+    monthly: list[tuple[Any, ...]] = []
+    for w in sorted(pdp.wells, key=lambda x: x.api10):
+        oil = [float(v) for v in w.oil_bbl]
+        gas = [float(v) for v in w.gas_mcf]
+        water = [float(v) for v in w.water_bbl] if w.water_bbl is not None else None
+        catalog.append(
+            (
+                w.api10,
+                w.well_name,
+                w.operator,
+                w.basin,
+                w.bench,
+                w.forecast_start_month,
+                # remaining EUR = the months written, so the receiver's tie is exact
+                math.fsum(oil),
+                math.fsum(gas),
+                w.status,
+                w.data_through_month,
+                w.volume_source,
+                int(w.downtime_applied),
+                None,  # curve_id — DUC rows only
+                None,  # til_month — DUC rows only
+                w.unit_id,
+                w.county,
+                w.state,
+                _f(w.landing_tvd_ft),
+                _f(w.producing_lateral_ft),
+                _f(w.drilled_lateral_ft),
+                _f(w.gunbarrel_offset_ft),
+                _f(w.gunbarrel_offset_b_ft),
+                _f(w.lateral_azimuth_deg),
+                _f(w.surface_lon),
+                _f(w.surface_lat),
+                _f(w.heel_lon),
+                _f(w.heel_lat),
+                _f(w.toe_lon),
+                _f(w.toe_lat),
+                w.wellstick_wkt,
+            )
+        )
+        monthly.extend(
+            # ngl_bbl is 0.0 on every row: Blue Ox derives NGL by its own yield
+            (w.api10, i + 1, oil[i], gas[i], 0.0, water[i] if water is not None else None)
+            for i in range(len(oil))
+        )
+    return catalog, monthly
 
 
 def blueox_gpkg_filename(codename: str) -> str:
@@ -700,7 +843,9 @@ def _write_spatial(
 # ============================ entry point ============================
 
 
-def build_blueox_gpkg(data: BlueOxExportData, ctx: GpkgContext) -> bytes:
+def build_blueox_gpkg(
+    data: BlueOxExportData, ctx: GpkgContext, pdp: PdpBlock | None = None
+) -> bytes:
     """Validate, then write ``<Deal>_eng.gpkg`` and return its bytes.
 
     Raises :class:`BlueOxContractError` on any v1 gate that still
@@ -708,8 +853,11 @@ def build_blueox_gpkg(data: BlueOxExportData, ctx: GpkgContext) -> bytes:
     bounds, history tie-out, gunbarrel frames) or any v2 keying gap —
     never a partial file.
     """
+    pdp = pdp or PdpBlock()
     _validate(data, workbook=False)
     _validate_v2(data, ctx)
+    _validate_pdp(pdp)
+    pdp_catalog, pdp_monthly = _pdp_rows(pdp)
 
     stamp = f"{data.export_date.isoformat()}T00:00:00.000Z"
     catalog, monthly = _curve_rows(data, ctx)
@@ -734,7 +882,9 @@ def build_blueox_gpkg(data: BlueOxExportData, ctx: GpkgContext) -> bytes:
                     " last_change, srs_id) VALUES (?, 'attributes', ?, '', ?, NULL)",
                     (table, table, stamp),
                 )
-            _insert(conn, "manifest", _manifest_rows(data))
+            _insert(conn, "manifest", [*_manifest_rows(data), *pdp.manifest])
+            _insert(conn, "pdp_forecast_catalog", pdp_catalog)
+            _insert(conn, "pdp_forecast_monthly", pdp_monthly)
             _insert(conn, "curve_catalog", catalog)
             _insert(conn, "curve_monthly", monthly)
             _insert(conn, "analogs", _analog_rows(data))

@@ -84,6 +84,7 @@ from app.exports.blueox import (
 from app.exports.blueox_gpkg import (
     ContextWellMeta,
     GpkgContext,
+    PdpBlock,
     blueox_gpkg_filename,
     build_blueox_gpkg,
 )
@@ -144,6 +145,9 @@ from app.exports.well_rows import (
 from app.exports.zone_name import default_zone_name, zone_name_error
 from app.forecasting.fit import _stream_di_hi, detect_at_bound
 from app.forecasting.types import ForecastConfig
+from app.pdp import gpkg as pdp_gpkg
+from app.pdp.export import PdpExportError
+from app.pdp.service import PdpConfig, PdpConfigError
 from app.type_curves.aggregate import PERCENTILE_KEYS
 from app.type_curves.risking import apply_risking, is_risked, normalize_multipliers
 from app.warehouse_client.intel_forecast import (
@@ -2684,8 +2688,19 @@ class BlueOxZoneKeyRow(BaseModel):
     problem: str | None
 
 
+class BlueOxPdpStatus(BaseModel):
+    """The deal's PDP-tab forecasts, as the v2 file would carry them."""
+
+    n_wells: int
+    n_streams: int
+    n_locked: int
+    data_through: date | None
+    vdr_id: str | None
+
+
 class BlueOxUnitsResponse(BaseModel):
     land_package: LandPackageStatus
+    pdp: BlueOxPdpStatus
     units: list[BlueOxUnitRow]
     zones: list[BlueOxZoneKeyRow]
     ready: bool  # every unit and zone bench resolved (the export may still refuse on data)
@@ -2713,8 +2728,16 @@ def get_blueox_units(
     deal = _load_or_404(session, deal_id)
     pkg = session.get(DealLandPackage, deal_id)
     status = _land_status(pkg)
+    ps = pdp_gpkg.summary(session, deal)
+    pdp = BlueOxPdpStatus(
+        n_wells=ps.n_wells,
+        n_streams=ps.n_streams,
+        n_locked=ps.n_locked,
+        data_through=ps.data_through,
+        vdr_id=ps.vdr_id,
+    )
     if not deal.blueox_config:
-        return BlueOxUnitsResponse(land_package=status, units=[], zones=[], ready=False)
+        return BlueOxUnitsResponse(land_package=status, pdp=pdp, units=[], zones=[], ready=False)
     cfg = BlueOxExportRequest.model_validate(deal.blueox_config)
     _resolve_zone_names(session, cfg.zones, fallback_to_curve=True)
     zones = []
@@ -2763,18 +2786,23 @@ def get_blueox_units(
         and all(u.problem is None for u in units)
         and all(z.problem is None for z in zones)
     )
-    return BlueOxUnitsResponse(land_package=status, units=units, zones=zones, ready=ready)
+    return BlueOxUnitsResponse(
+        land_package=status, pdp=pdp, units=units, zones=zones, ready=ready
+    )
 
 
 @router.post("/{deal_id}/blueox-export.gpkg")
 def export_deal_blueox_gpkg(
     deal_id: uuid.UUID,
     allow_stale: bool = False,
+    include_pdp: bool = False,
     session: Session = Depends(get_session),
 ) -> Response:
     """Cut the v2 engineering drop (`<Deal>_eng.gpkg`) from the SAVED
     config and the Land package stored on the deal. Same staleness gate
-    as the workbook. Not written to the export log: "Notify Blue Ox"
+    as the workbook. `include_pdp` adds the deal's PDP-tab forecasts as
+    valued PDP rows — opt-in, because their presence is what makes the
+    receiver value those wells. Not written to the export log: "Notify Blue Ox"
     keeps naming the governing workbook until v2 is the format of
     record."""
     deal = _load_or_404(session, deal_id)
@@ -2805,8 +2833,19 @@ def export_deal_blueox_gpkg(
     )
     try:
         ctx = _collect_gpkg_context(session, req, data, land_units)
-        content = build_blueox_gpkg(data, ctx)
-    except BlueOxContractError as exc:
+        pdp = PdpBlock()
+        if include_pdp:
+            in_drop = {
+                str(inv.well_name): (ctx.unit_keys[str(inv.dsu_id)].unit_id, inv)
+                for inv in [
+                    *(i for z in data.zones for i in z.inventory if i.category == "PDP"),
+                    *(i for _label, i in data.pdp_context_rows),
+                ]
+                if inv.dsu_id in ctx.unit_keys
+            }
+            pdp = pdp_gpkg.assemble_block(session, deal, PdpConfig.from_deal(deal), in_drop)
+        content = build_blueox_gpkg(data, ctx, pdp)
+    except (BlueOxContractError, PdpExportError, PdpConfigError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     log.info(
         "deal_blueox_gpkg_exported",
@@ -2815,6 +2854,7 @@ def export_deal_blueox_gpkg(
         n_zones=len(data.zones),
         n_units=len({u.unit_id for u in ctx.unit_keys.values()}),
         land_sha256=pkg.sha256 if pkg else None,
+        n_pdp_wells=len(pdp.wells),
         bytes=len(content),
     )
     return Response(
