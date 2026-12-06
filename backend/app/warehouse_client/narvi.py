@@ -529,6 +529,29 @@ def fetch_narvi_dsu_frames(
     ]
 
 
+_AOI_SQL = text(
+    """
+        SELECT deal_id, scenario_id, ST_AsBinary(aoi_geom) AS aoi_wkb
+        FROM narvi.scenario
+        WHERE (deal_id, scenario_id) IN :pairs AND aoi_geom IS NOT NULL
+        ORDER BY deal_id, scenario_id
+        """
+).bindparams(bindparam("pairs", expanding=True))
+
+
+def fetch_narvi_scenario_aois(
+    wh: Session, selections: Sequence[tuple[str, str]]
+) -> dict[str, bytes]:
+    """Unit outline (WKB, WGS84) per selected scenario, keyed by
+    dsu_id ("<deal_id>/<scenario_id>") — what the v2 drop matches to
+    Land's `units` layer. A scenario saved without an outline is simply
+    absent; the caller reports it as unmatched."""
+    if not selections:
+        return {}
+    rows = wh.execute(_AOI_SQL, {"pairs": [tuple(p) for p in selections]}).all()
+    return {f"{r.deal_id}/{r.scenario_id}": bytes(r.aoi_wkb) for r in rows}
+
+
 def fetch_narvi_inventory(
     wh: Session, selections: Sequence[tuple[str, str]]
 ) -> list[NarviInventoryWell]:
