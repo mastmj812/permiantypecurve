@@ -273,6 +273,39 @@ def land_package_summary(blob: bytes) -> dict[str, Any]:
     }
 
 
+def read_well_interests(blob: bytes) -> dict[str, dict[str, float]]:
+    """Land's ``well_interests`` per api10: ``{"wi": sum, "nri": sum,
+    "rows": n}`` over the well's rows (one per entity / interest type).
+    Empty when the package has no such table."""
+    out: dict[str, dict[str, float]] = {}
+    fd, path = tempfile.mkstemp(suffix=".gpkg")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(blob)
+        conn = sqlite3.connect(path)
+        try:
+            cols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(well_interests)")}
+            if "api10" not in cols:
+                return {}
+            wi = "wi" if "wi" in cols else "NULL"
+            nri = "nri" if "nri" in cols else "NULL"
+            for api10, w, n in conn.execute(f"SELECT api10, {wi}, {nri} FROM well_interests"):
+                key = str(api10 or "").strip()
+                if not key:
+                    continue
+                row = out.setdefault(key, {"wi": 0.0, "nri": 0.0, "rows": 0.0})
+                row["wi"] += float(w or 0.0)
+                row["nri"] += float(n or 0.0)
+                row["rows"] += 1.0
+        except sqlite3.DatabaseError as exc:
+            raise BlueOxContractError(f"Land package is not a readable GeoPackage: {exc}") from exc
+        finally:
+            conn.close()
+    finally:
+        os.unlink(path)
+    return out
+
+
 def zone_bench(benches: Sequence[str], stated: str | None) -> tuple[str | None, str | None]:
     """(canonical bench, problem) of one zone, from config alone."""
     bench, why = _zone_bench("", benches, stated)

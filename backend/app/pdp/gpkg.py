@@ -21,6 +21,14 @@ What differs from the PDP workbook (``exports/blueox_pdp``):
 Volumes are calendar-month, gross 8/8ths: producing-day model rate x
 per-well uptime, so ``downtime_applied`` is true on every row. A stream
 with no forecast row is zeros for oil / gas and NULL for water.
+
+Two sources feed one block. A well forecast from seller DAILY data
+(``pdp_forecasts``) always wins; every other interest well comes from
+the MONTHLY method (``pdp_monthly_forecasts``,
+``app.forecasting.pdp_monthly``): fit shape scaled to the trailing
+six-month calendar-day rate, so downtime is in the level and
+``downtime_applied`` is true there too. Each row says which
+(``volume_source`` = ``seller_daily`` | ``public_monthly``).
 """
 
 from __future__ import annotations
@@ -34,13 +42,14 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.db.models import Deal, PdpForecast, VdrDailyProduction, Well
+from app.db.models import Deal, PdpForecast, PdpMonthlyForecast, VdrDailyProduction, Well
 from app.exports.blueox import InventoryRow
 from app.exports.blueox_gpkg import VALID_BASINS, PdpBlock, PdpForecastWell
 from app.exports.blueox_pdp import FORECAST_METHOD, PDP_STREAMS
 from app.forecasting import daily
+from app.forecasting import pdp_monthly as monthly_method
 from app.pdp.export import PdpExportError, build_well, month_starts
-from app.pdp.service import SELLER_PDNP_CATEGORY, PdpConfig, load_daily
+from app.pdp.service import SELLER_PDNP_CATEGORY, PdpConfig, PdpConfigError, load_daily
 
 MAX_MONTHS = 600
 VOLUME_SOURCE = "seller_daily"
@@ -51,6 +60,22 @@ VOLUME_BASIS = (
     "economic limit)"
 )
 WATER_BASIS = "forecast fitted on seller-measured daily water (VDR), not Novi's TX allocation"
+MONTHLY_SOURCE = "public_monthly"
+MONTHLY_METHOD = (
+    "standard monthly fit per stream (calendar-day rates, each stream on its own peak, modified "
+    "hyperbolic) scaled to the reported volume of the trailing 6 reported months; a portfolio "
+    "method, unbiased in total, wide per well (Summit 12-month hold-out, 374 wells: -2.5 % gross, "
+    "per-well P10-P90 0.58-1.56)"
+)
+MONTHLY_VOLUME_BASIS = (
+    "calendar-month gross 8/8ths wellhead; routine downtime is in the level (downtime_applied = "
+    "1); forecast months only, month 1 = the month after the well's last reported month; exact "
+    "monthly integrals through first production + 50 yr (raw technical, no economic limit)"
+)
+MONTHLY_WATER_BASIS = (
+    "forecast only where water is measured; Texas wells carry vendor-allocated water and have "
+    "NULL water"
+)
 _STATE_BY_API_PREFIX = {"42": "TX", "30": "NM"}
 
 
@@ -63,6 +88,9 @@ class PdpSummary:
     n_locked: int
     data_through: date | None
     vdr_id: str | None
+    n_monthly_wells: int = 0  # forecast from public monthly data (not skipped)
+    n_monthly_skipped: int = 0
+    monthly_data_through: date | None = None
 
 
 def summary(session: Session, deal: Deal) -> PdpSummary:
@@ -71,12 +99,22 @@ def summary(session: Session, deal: Deal) -> PdpSummary:
             PdpForecast.deal_id == deal.id
         )
     ).all()
+    daily_apis = {r[0] for r in rows}
+    monthly = session.execute(
+        select(
+            PdpMonthlyForecast.api10, PdpMonthlyForecast.status, PdpMonthlyForecast.data_through
+        ).where(PdpMonthlyForecast.deal_id == deal.id)
+    ).all()
+    live = [m for m in monthly if m[1] != "skipped" and m[0] not in daily_apis]
     return PdpSummary(
-        n_wells=len({r[0] for r in rows}),
+        n_wells=len(daily_apis),
         n_streams=len(rows),
         n_locked=sum(1 for r in rows if r[1]),
         data_through=max((r[2] for r in rows), default=None),
         vdr_id=(deal.pdp_config or {}).get("vdr_id"),
+        n_monthly_wells=len(live),
+        n_monthly_skipped=sum(1 for m in monthly if m[1] == "skipped"),
+        monthly_data_through=max((m[2] for m in live if m[2] is not None), default=None),
     )
 
 
@@ -98,23 +136,85 @@ def _status(oil_method: str | None, seller_category: str | None) -> str:
     return "pdnp" if seller_category == SELLER_PDNP_CATEGORY else "producing"
 
 
-def assemble_block(
+def _headers(session: Session, api10s: list[str]) -> dict[str, Any]:
+    return {
+        w[0]: w
+        for w in session.execute(
+            select(
+                Well.api10,
+                Well.name,
+                Well.operator,
+                Well.basin_blueox,
+                Well.formation_blueox,
+                Well.county,
+                Well.tvd_ft,
+                Well.lateral_ft,
+                func.ST_X(Well.sh_geom),
+                func.ST_Y(Well.sh_geom),
+                func.ST_AsText(Well.wellstick),
+            ).where(Well.api10.in_(api10s))
+        ).all()
+    }
+
+
+def _well(
+    api10: str,
+    hdr: Any,
+    name: str,
+    ctx: tuple[str, InventoryRow] | None,
+    *,
+    months: list[date],
+    oil: list[float],
+    gas: list[float],
+    water: list[float] | None,
+    status: str,
+    data_through: date,
+    volume_source: str,
+) -> PdpForecastWell:
+    unit_id, inv = ctx if ctx is not None else (None, None)
+    return PdpForecastWell(
+        api10=api10,
+        well_name=name,
+        operator=str(hdr[2] or "(unknown)"),
+        basin=str(hdr[3]),
+        bench=str(hdr[4] or "(unmapped)"),
+        forecast_start_month=months[0].strftime("%Y-%m"),
+        oil_bbl=oil,
+        gas_mcf=gas,
+        water_bbl=water,
+        status=status,
+        data_through_month=data_through.strftime("%Y-%m"),
+        volume_source=volume_source,
+        downtime_applied=True,
+        unit_id=unit_id,
+        county=hdr[5],
+        state=_STATE_BY_API_PREFIX.get(api10[:2]),
+        landing_tvd_ft=hdr[6],
+        producing_lateral_ft=hdr[7],
+        drilled_lateral_ft=inv.drilled_lateral_ft if inv is not None else None,
+        gunbarrel_offset_ft=inv.gunbarrel_offset_ft if inv is not None else None,
+        gunbarrel_offset_b_ft=inv.gunbarrel_offset_b_ft if inv is not None else None,
+        lateral_azimuth_deg=inv.lateral_azimuth_deg if inv is not None else None,
+        surface_lon=hdr[8],
+        surface_lat=hdr[9],
+        heel_lon=inv.heel_a_lon if inv is not None else None,
+        heel_lat=inv.heel_a_lat if inv is not None else None,
+        toe_lon=inv.toe_a_lon if inv is not None else None,
+        toe_lat=inv.toe_a_lat if inv is not None else None,
+        wellstick_wkt=hdr[10],
+    )
+
+
+def _daily_wells(
     session: Session,
     deal: Deal,
-    cfg: PdpConfig,
-    context: Mapping[str, tuple[str, InventoryRow]] | None = None,
-) -> PdpBlock:
-    """Every well with a PDP forecast on the deal -> :class:`PdpBlock`.
-    ``context`` = api10 -> (Land unit_id, the drop's display row) for
-    wells the drop already carries as context: their unit link and
-    gunbarrel offset ride along. Raises :class:`PdpExportError` when the
-    deal has no forecasts or a forecast well cannot be keyed (not in the
-    wells table, or no Blue Ox basin)."""
-    rows = list(
-        session.execute(select(PdpForecast).where(PdpForecast.deal_id == deal.id)).scalars()
-    )
-    if not rows:
-        raise PdpExportError("no PDP forecasts for this deal — sync and run the forecast first")
+    rows: list[PdpForecast],
+    context: Mapping[str, tuple[str, InventoryRow]],
+) -> tuple[list[PdpForecastWell], list[tuple[str, Any]]]:
+    try:
+        cfg = PdpConfig.from_deal(deal)
+    except PdpConfigError as exc:
+        raise PdpExportError(str(exc)) from exc
     by_well: dict[str, dict[str, PdpForecast]] = defaultdict(dict)
     for r in rows:
         by_well[r.api10][r.stream.value] = r
@@ -130,24 +230,7 @@ def assemble_block(
             .group_by(VdrDailyProduction.api10)
         ).all()
     }
-    headers = {
-        w[0]: w
-        for w in session.execute(
-            select(
-                Well.api10,
-                Well.name,
-                Well.operator,
-                Well.basin_blueox,
-                Well.formation_blueox,
-                Well.county,
-                Well.tvd_ft,
-                Well.lateral_ft,
-                func.ST_X(Well.sh_geom),
-                func.ST_Y(Well.sh_geom),
-                func.ST_AsText(Well.wellstick),
-            ).where(Well.api10.in_(sorted(by_well)))
-        ).all()
-    }
+    headers = _headers(session, sorted(by_well))
     problems: list[str] = []
     wells: list[PdpForecastWell] = []
     shut_in: list[str] = []
@@ -179,45 +262,26 @@ def assemble_block(
         status = _status(built.methods.get("oil"), seller_cat)
         if status == "shut_in":
             shut_in.append(name)
-        unit_id, inv = (context or {}).get(api10, (None, None))
         wells.append(
-            PdpForecastWell(
-                api10=api10,
-                well_name=name,
-                operator=str(hdr[2] or "(unknown)"),
-                basin=str(hdr[3]),
-                bench=str(hdr[4] or "(unmapped)"),
-                forecast_start_month=months[0].strftime("%Y-%m"),
-                oil_bbl=built.volumes["oil"],
-                gas_mcf=built.volumes["gas"],
-                water_bbl=built.volumes["water"] if built.methods.get("water") != "none" else None,
+            _well(
+                api10,
+                hdr,
+                name,
+                context.get(api10),
+                months=months,
+                oil=built.volumes["oil"],
+                gas=built.volumes["gas"],
+                water=built.volumes["water"] if built.methods.get("water") != "none" else None,
                 status=status,
-                data_through_month=data_through.strftime("%Y-%m"),
+                data_through=data_through,
                 volume_source=VOLUME_SOURCE,
-                downtime_applied=True,
-                unit_id=unit_id,
-                county=hdr[5],
-                state=_STATE_BY_API_PREFIX.get(api10[:2]),
-                landing_tvd_ft=hdr[6],
-                producing_lateral_ft=hdr[7],
-                drilled_lateral_ft=inv.drilled_lateral_ft if inv is not None else None,
-                gunbarrel_offset_ft=inv.gunbarrel_offset_ft if inv is not None else None,
-                gunbarrel_offset_b_ft=inv.gunbarrel_offset_b_ft if inv is not None else None,
-                lateral_azimuth_deg=inv.lateral_azimuth_deg if inv is not None else None,
-                surface_lon=hdr[8],
-                surface_lat=hdr[9],
-                heel_lon=inv.heel_a_lon if inv is not None else None,
-                heel_lat=inv.heel_a_lat if inv is not None else None,
-                toe_lon=inv.toe_a_lon if inv is not None else None,
-                toe_lat=inv.toe_a_lat if inv is not None else None,
-                wellstick_wkt=hdr[10],
             )
         )
     if problems:
         raise PdpExportError("PDP forecasts cannot be keyed: " + "; ".join(problems))
     fit_stamp = max(r.updated_at for r in rows)
     manifest: list[tuple[str, Any]] = [
-        ("pdp_forecast_wells", len(wells)),
+        ("pdp_daily_wells", len(wells)),
         (
             "pdp_forecast_source",
             f"anduin pdp_forecasts on seller VDR daily production ({cfg.vdr_id}), "
@@ -234,4 +298,109 @@ def assemble_block(
         ("pdp_shut_in_wells", "; ".join(sorted(shut_in)) or "none"),
         ("pdp_streams", ", ".join(PDP_STREAMS)),
     ]
-    return PdpBlock(wells=tuple(wells), manifest=tuple((k, str(v)) for k, v in manifest))
+    return wells, manifest
+
+
+def _monthly_wells(
+    session: Session,
+    deal: Deal,
+    context: Mapping[str, tuple[str, InventoryRow]],
+    exclude: set[str],
+) -> tuple[list[PdpForecastWell], list[tuple[str, Any]]]:
+    all_rows = list(
+        session.execute(
+            select(PdpMonthlyForecast).where(PdpMonthlyForecast.deal_id == deal.id)
+        ).scalars()
+    )
+    rows = [r for r in all_rows if r.status != "skipped" and r.api10 not in exclude]
+    if not rows:
+        return [], []
+    headers = _headers(session, sorted(r.api10 for r in rows))
+    wells: list[PdpForecastWell] = []
+    problems: list[str] = []
+    for r in sorted(rows, key=lambda x: x.api10):
+        hdr = headers.get(r.api10)
+        if hdr is None or hdr[3] not in VALID_BASINS or r.data_through is None:
+            problems.append(f"{r.api10}: cannot be keyed (wells table / basin) — re-run")
+            continue
+        streams = {
+            s: monthly_method.StreamForecast.from_json(raw) for s, raw in (r.streams or {}).items()
+        }
+        n = monthly_method.forecast_month_count(r.data_through, r.first_prod or r.data_through)
+        months = month_starts(next_month(r.data_through), n)
+
+        def vols(stream: str, _s: Any = streams, _d: date = r.data_through, _n: int = n) -> Any:
+            sf = _s.get(stream)
+            return monthly_method.stream_volumes(sf, _d, _n) if sf is not None else None
+
+        water = streams.get("water")
+        wells.append(
+            _well(
+                r.api10,
+                hdr,
+                str(hdr[1] or r.api10),
+                context.get(r.api10),
+                months=months,
+                oil=vols("oil") or [0.0] * n,
+                gas=vols("gas") or [0.0] * n,
+                water=vols("water")
+                if water is not None and water.method == monthly_method.METHOD_ANCHORED
+                else None,
+                status=r.status,
+                data_through=r.data_through,
+                volume_source=MONTHLY_SOURCE,
+            )
+        )
+    if problems:
+        raise PdpExportError("monthly PDP forecasts: " + "; ".join(problems))
+    stamp = max(r.created_at for r in rows)
+    skipped = [r for r in all_rows if r.status == "skipped"]
+    manifest: list[tuple[str, Any]] = [
+        ("pdp_monthly_wells", len(wells)),
+        (
+            "pdp_monthly_source",
+            f"anduin pdp_monthly_forecasts on warehouse monthly production, run {stamp:%Y-%m-%d}",
+        ),
+        ("pdp_monthly_method", MONTHLY_METHOD),
+        ("pdp_monthly_volume_basis", MONTHLY_VOLUME_BASIS),
+        ("pdp_monthly_water_basis", MONTHLY_WATER_BASIS),
+        (
+            "pdp_monthly_data_through",
+            max(r.data_through for r in rows if r.data_through).strftime("%Y-%m"),
+        ),
+        (
+            "pdp_monthly_zero_forecast_wells",
+            sum(1 for r in rows if r.status in ("shut_in", "inactive")),
+        ),
+        ("pdp_monthly_interest_wells_not_forecast", len(skipped)),
+        ("pdp_monthly_review_status", "machine forecast, not reviewed per well"),
+    ]
+    return wells, manifest
+
+
+def assemble_block(
+    session: Session,
+    deal: Deal,
+    context: Mapping[str, tuple[str, InventoryRow]] | None = None,
+) -> PdpBlock:
+    """Every well with a PDP forecast on the deal -> :class:`PdpBlock`:
+    the daily-data wells, then every other well of the monthly run.
+    ``context`` = api10 -> (Land unit_id, the drop's display row) for
+    wells the drop already carries as context: their unit link and
+    gunbarrel offset ride along. Raises :class:`PdpExportError` when the
+    deal has no forecast at all or a forecast well cannot be keyed."""
+    ctx = context or {}
+    daily_rows = list(
+        session.execute(select(PdpForecast).where(PdpForecast.deal_id == deal.id)).scalars()
+    )
+    wells: list[PdpForecastWell] = []
+    manifest: list[tuple[str, Any]] = []
+    if daily_rows:
+        wells, manifest = _daily_wells(session, deal, daily_rows, ctx)
+    m_wells, m_manifest = _monthly_wells(session, deal, ctx, {w.api10 for w in wells})
+    if not wells and not m_wells:
+        raise PdpExportError(
+            "no PDP forecasts for this deal — run the PDP tab forecast or the monthly PDP run"
+        )
+    lines = [("pdp_forecast_wells", len(wells) + len(m_wells)), *manifest, *m_manifest]
+    return PdpBlock(wells=(*wells, *m_wells), manifest=tuple((k, str(v)) for k, v in lines))
