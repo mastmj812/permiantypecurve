@@ -16,12 +16,16 @@ import {
   type BlueOxScenarioRef,
   type BlueOxScenarioStatus,
   BlueOxStaleError,
+  type BlueOxUnitsResponse,
   type DealSummary,
   type NarviScenario,
   downloadBlueOxExport,
+  downloadBlueOxGpkg,
   getBlueOxConfig,
+  getBlueOxUnits,
   listNarviScenarios,
   putBlueOxConfig,
+  putLandPackage,
 } from "../api/deals";
 import { type TypeCurveSummary, listTypeCurves } from "../api/typeCurves";
 import { defaultZoneName, zoneNameError } from "../api/zoneName";
@@ -31,6 +35,7 @@ import {
   liveScopeRefs,
   pruneZoneScopes,
 } from "../map/blueoxScope";
+import { canonicalBench } from "../map/blueoxV2";
 import { codeRank } from "../map/formations";
 import { scenarioMatches, searchTerms } from "../map/scenarioSearch";
 import { BlueOxNotifyPanel } from "./BlueOxNotifyPanel";
@@ -106,7 +111,12 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
   const [scenariosLoaded, setScenariosLoaded] = useState(false);
   const [scenarioError, setScenarioError] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
-  const [busy, setBusy] = useState<"load" | "save" | "export" | null>("load");
+  const [busy, setBusy] = useState<"load" | "save" | "export" | "gpkg" | "land" | null>("load");
+  // v2 (.gpkg) review: Land package on the deal + the Land unit each
+  // SAVED selection resolves to. A warehouse round-trip, loaded apart
+  // from the form; reloaded after a save and after a Land upload.
+  const [v2, setV2] = useState<BlueOxUnitsResponse | null>(null);
+  const [v2Error, setV2Error] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   // Zone index whose scenario-scope picker is expanded (null = none).
@@ -145,6 +155,12 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
         }
       } catch (e) {
         if (alive) setScenarioError(String(e));
+      }
+      try {
+        const u = await getBlueOxUnits(deal.id);
+        if (alive) setV2(u);
+      } catch (e) {
+        if (alive) setV2Error(String(e));
       }
     })();
     return () => {
@@ -187,6 +203,15 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
     setNotice(null);
   };
 
+  const reloadV2 = async () => {
+    try {
+      setV2(await getBlueOxUnits(deal.id));
+      setV2Error(null);
+    } catch (e) {
+      setV2Error(String(e));
+    }
+  };
+
   const onSave = async () => {
     setBusy("save");
     setError(null);
@@ -196,8 +221,46 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
       setNarviStatus(resp.narvi_status);
       setDirty(false);
       setNotice("config saved — narvi selections pinned");
+      await reloadV2();
     } catch (e) {
       setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const onLandFile = async (file: File) => {
+    setBusy("land");
+    setError(null);
+    try {
+      const st = await putLandPackage(deal.id, file);
+      setNotice(`stored ${st.filename ?? file.name} — ${st.n_units ?? 0} Land units`);
+      await reloadV2();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const onExportGpkg = async (allowStale = false) => {
+    setBusy("gpkg");
+    setError(null);
+    try {
+      const filename = await downloadBlueOxGpkg(deal.id, { allowStale });
+      setNotice(`exported ${filename} (v2) — not logged for Notify; the workbook stays the governing drop`);
+    } catch (e) {
+      if (e instanceof BlueOxStaleError) {
+        const go = window.confirm(
+          `${e.message}\n\nExport anyway with the CURRENT narvi inventory?`,
+        );
+        if (go) {
+          await onExportGpkg(true);
+          return;
+        }
+      } else {
+        setError(String(e));
+      }
     } finally {
       setBusy(null);
     }
@@ -426,6 +489,36 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
         ? `re-scope the ${scopeProblems === 1 ? "zone" : `${scopeProblems} zones`} marked `
           + "in red — scope names scenarios no longer selected"
         : null;
+
+  // v2 review rows keyed by pair; the table itself iterates the CURRENT
+  // selections so a typed unit id is editable before the save.
+  const v2ByKey = new Map(
+    (v2?.units ?? []).map((u) => [pairKey(u.deal_id, u.scenario_id), u] as const),
+  );
+  const land = v2?.land_package ?? null;
+  const setSelectionUnit = (dealId: string, scenarioId: string, unitId: string) =>
+    edit({
+      narvi_selections: cfg.narvi_selections.map((x) =>
+        x.deal_id === dealId && x.scenario_id === scenarioId
+          ? { ...x, unit_id: unitId.trim() || null }
+          : x,
+      ),
+    });
+  const zoneBenches = cfg.zones.map((z) => canonicalBench(z.benches, z.bench));
+  const v2UnitProblems = cfg.narvi_selections.filter((x) => {
+    const row = v2ByKey.get(pairKey(x.deal_id, x.scenario_id));
+    return !row || row.problem !== null;
+  }).length;
+  const v2BenchProblems = zoneBenches.filter((b) => b.needsStated).length;
+  const gpkgBlocked = dirty
+    ? "save the config first — export runs the SAVED config"
+    : !land?.present
+      ? "store Land's <Deal>_land.gpkg on the deal first"
+      : v2UnitProblems > 0
+        ? `${v2UnitProblems} scenario${v2UnitProblems === 1 ? "" : "s"} without a Land unit — see the v2 package section`
+        : v2BenchProblems > 0
+          ? `${v2BenchProblems} zone${v2BenchProblems === 1 ? "" : "s"} spanning benches — state one bench each`
+          : null;
 
   const setZoneBenches = (i: number, benches: string[]) =>
     edit(
@@ -772,6 +865,125 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
             onChange={(e) => edit({
               exclude_benches: e.target.value.split(",").map((b) => b.trim()).filter(Boolean),
             })} />
+
+          <h4 style={{ margin: "14px 0 4px" }}>v2 package (.gpkg)</h4>
+          <p className="muted" style={{ margin: "0 0 6px" }}>
+            The v2 drop keys every location to Land's unit id. Store Land's
+            {" "}&lt;Deal&gt;_land.gpkg once per deal; each selected scenario is then matched
+            to Land's units by outline overlap (90% or more). Type a unit id only where
+            the outline does not match. Matches shown are for the SAVED config.
+          </p>
+          {v2Error && <div className="alert alert-error" style={{ fontSize: 13 }}>{v2Error}</div>}
+          <div style={{ fontSize: 14, marginBottom: 6 }}>
+            {land?.present ? (
+              <span>
+                <b>{land.filename}</b>
+                <span className="muted">
+                  {" "}· {land.n_units} units (
+                  {Object.entries(land.units_by_basin).map(([b, n]) => `${b} ${n}`).join(", ")})
+                  {land.as_of_date ? ` · as of ${land.as_of_date}` : ""}
+                  {land.uploaded_at ? ` · stored ${land.uploaded_at.slice(0, 10)}` : ""}
+                </span>
+              </span>
+            ) : (
+              <span style={{ color: "#b45309", fontWeight: 600 }}>
+                {v2 ? "no Land package stored on this deal" : "loading…"}
+              </span>
+            )}{" "}
+            <label className="link-btn" style={{ cursor: "pointer" }}>
+              {land?.present ? "replace…" : "store Land package…"}
+              <input type="file" accept=".gpkg" style={{ display: "none" }}
+                disabled={busy !== null}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = "";
+                  if (f) void onLandFile(f);
+                }} />
+            </label>
+            {busy === "land" && <span className="muted"> storing…</span>}
+          </div>
+          {cfg.narvi_selections.length > 0 && (
+            <table style={{ width: "100%", fontSize: 14, borderCollapse: "collapse" }}>
+              <thead>
+                <tr style={{ textAlign: "left" }}>
+                  <th>scenario</th><th>Land unit</th><th>basin</th>
+                  <th title="share of the combined outline the two polygons have in common">overlap</th>
+                  <th title="type Land's unit id only when the outline does not match">unit id (typed)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {cfg.narvi_selections.map((sel) => {
+                  const key = pairKey(sel.deal_id, sel.scenario_id);
+                  const row = v2ByKey.get(key);
+                  const meta = scenarios.find(
+                    (s) => s.deal_id === sel.deal_id && s.scenario_id === sel.scenario_id,
+                  );
+                  return (
+                    <tr key={key} title={key}>
+                      <td style={{ paddingRight: 8 }}>{meta?.name ?? sel.scenario_id}</td>
+                      <td style={{ paddingRight: 8 }}>
+                        {row?.unit_id ? (
+                          <span>
+                            {row.unit_id}
+                            {row.unit_label && row.unit_label !== row.unit_id && (
+                              <span className="muted"> · {row.unit_label}</span>
+                            )}
+                            {row.stated && <span className="muted"> · typed</span>}
+                          </span>
+                        ) : row?.problem ? (
+                          <span style={{ color: "#dc2626" }}>
+                            no match
+                            {row.candidates.length > 0 && " — closest: "}
+                            {row.candidates.map((c) => (
+                              <button key={c.unit_id} type="button" className="link-btn"
+                                title="use this Land unit for the scenario"
+                                onClick={() => setSelectionUnit(sel.deal_id, sel.scenario_id, c.unit_id)}>
+                                {c.unit_id} ({Math.round(c.overlap * 100)}%)
+                              </button>
+                            ))}
+                          </span>
+                        ) : (
+                          <span className="muted">
+                            {land?.present ? "save the config to match" : "—"}
+                          </span>
+                        )}
+                      </td>
+                      <td style={{ paddingRight: 8 }}>{row?.basin ?? ""}</td>
+                      <td style={{ paddingRight: 8 }}>
+                        {row?.overlap != null ? `${Math.round(row.overlap * 100)}%` : ""}
+                      </td>
+                      <td>
+                        <input value={sel.unit_id ?? ""} size={14} placeholder="U-…"
+                          onChange={(e) =>
+                            setSelectionUnit(sel.deal_id, sel.scenario_id, e.target.value)} />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+          {cfg.zones.some((z, i) => zoneBenches[i]?.needsStated || z.bench) && (
+            <div style={{ fontSize: 14, marginTop: 6 }}>
+              <div className="muted">
+                A v2 curve carries one bench. These zones map several (or none) — state one each:
+              </div>
+              {cfg.zones.map((z, i) => {
+                const cb = zoneBenches[i];
+                if (!cb || !(cb.needsStated || z.bench)) return null;
+                return (
+                  <label key={i} style={{ display: "block", marginTop: 2 }}>
+                    <b>{z.zone_name ?? zoneNames[i]?.suggestion ?? curveById.get(z.type_curve_id)?.name}</b>
+                    {" "}
+                    <input value={z.bench ?? ""} size={10}
+                      placeholder={cb.options.join(" / ") || "bench"}
+                      style={cb.needsStated ? { borderColor: "#dc2626" } : undefined}
+                      onChange={(e) => setZone(i, { bench: e.target.value.trim() || null })} />
+                  </label>
+                );
+              })}
+            </div>
+          )}
         </div>
         {notifyOpen && (
           <section style={{ padding: "10px 16px", borderTop: "1px solid var(--border, #e5e7eb)" }}>
@@ -789,6 +1001,13 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
             title={dirty ? "save the config first — export runs the SAVED config" : "cut the governing workbook from the saved config"}
             onClick={() => void onExport()}>
             {busy === "export" ? "exporting…" : "Export drop .xlsx"}
+          </button>
+          <button type="button" className="tb-btn"
+            disabled={busy !== null || gpkgBlocked !== null}
+            title={gpkgBlocked
+              ?? "cut the v2 engineering drop (<Deal>_eng.gpkg) from the saved config and the stored Land package"}
+            onClick={() => void onExportGpkg()}>
+            {busy === "gpkg" ? "exporting…" : "Export drop .gpkg"}
           </button>
           <button type="button" className="tb-btn" disabled={busy !== null || dirty}
             title={dirty

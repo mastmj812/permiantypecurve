@@ -3,6 +3,7 @@
 """
 
 from app.db.models.blueox_exports import BlueOxExport
+from app.db.models.deal_land_packages import DealLandPackage
 from app.db.models.deal_polygons import DealPolygon
 from app.db.models.deals import Deal
 from app.db.models.forecasts import FitMethod, Forecast, ModelType, Stream
@@ -18,6 +19,7 @@ __all__ = [
     "AlignmentMethod",
     "BlueOxExport",
     "Deal",
+    "DealLandPackage",
     "DealPolygon",
     "FitMethod",
     "Forecast",

@@ -136,12 +136,18 @@ export interface BlueOxZoneSpec {
   // benches capture — the geographic grain for same-bench west/east
   // curve splits on wide deals.
   scenario_scope?: BlueOxScenarioRef[] | null;
+  // v2 (.gpkg) only: the curve's ONE canonical bench — needed only when
+  // `benches` spans more than one (map/blueoxV2.ts canonicalBench).
+  bench?: string | null;
 }
 
 export interface BlueOxNarviSelection {
   deal_id: string;
   scenario_id: string;
   pinned_updated_at?: string | null; // stamped server-side on save
+  // v2 (.gpkg) only: Land's unit_id (U-…) typed by hand for a unit whose
+  // outline does not match Land's units layer. Normally absent.
+  unit_id?: string | null;
 }
 
 export interface BlueOxConfig {
@@ -492,4 +498,88 @@ export async function postBlueOxNotify(
     throw new Error(`notify failed: ${detail}`);
   }
   return (await r.json()) as { text: string; notified_at: string };
+}
+
+// ---------------- Blue Ox v2 handoff (<Deal>_land.gpkg -> <Deal>_eng.gpkg) --
+
+// Land's package stored on the deal (one per deal; an upload replaces it).
+export interface LandPackageStatus {
+  present: boolean;
+  filename: string | null;
+  sha256: string | null;
+  uploaded_at: string | null;
+  uploaded_by: string | null;
+  n_units: number | null;
+  units_by_basin: Record<string, number>;
+  deal_codename: string | null;
+  as_of_date: string | null;
+  schema_version: string | null;
+  n_well_interest_wells: number | null;
+}
+
+// One selected narvi scenario against Land's units layer.
+export interface BlueOxUnitRow {
+  deal_id: string;
+  scenario_id: string;
+  unit_id: string | null;
+  unit_label: string | null;
+  basin: string | null;
+  overlap: number | null; // outline intersection-over-union, 0..1
+  stated: boolean;
+  problem: string | null;
+  candidates: { unit_id: string; overlap: number }[];
+}
+
+export interface BlueOxUnitsResponse {
+  land_package: LandPackageStatus;
+  units: BlueOxUnitRow[];
+  zones: { zone_name: string | null; bench: string | null; problem: string | null }[];
+  ready: boolean;
+}
+
+// The v2 keys the SAVED config resolves to (read-only review).
+export async function getBlueOxUnits(dealId: string): Promise<BlueOxUnitsResponse> {
+  const r = await apiFetch(`/api/deals/${dealId}/blueox-units`);
+  if (!r.ok) {
+    throw new Error(`unit review failed: ${(await safeDetail(r)) ?? r.status}`);
+  }
+  return (await r.json()) as BlueOxUnitsResponse;
+}
+
+export async function putLandPackage(dealId: string, file: File): Promise<LandPackageStatus> {
+  const fd = new FormData();
+  fd.append("file", file, file.name);
+  const r = await apiFetch(`/api/deals/${dealId}/land-package`, { method: "PUT", body: fd });
+  if (!r.ok) {
+    throw new Error(`Land package refused: ${(await safeDetail(r)) ?? r.status}`);
+  }
+  return (await r.json()) as LandPackageStatus;
+}
+
+export async function downloadBlueOxGpkg(
+  dealId: string,
+  opts: { allowStale?: boolean } = {},
+): Promise<string> {
+  const qs = opts.allowStale ? "?allow_stale=true" : "";
+  const r = await apiFetch(`/api/deals/${dealId}/blueox-export.gpkg${qs}`, {
+    method: "POST",
+  });
+  if (r.status === 409) {
+    throw new BlueOxStaleError((await safeDetail(r)) ?? "narvi scenarios changed");
+  }
+  if (!r.ok) {
+    throw new Error(`blue ox .gpkg export failed: ${(await safeDetail(r)) ?? r.status}`);
+  }
+  const cd = r.headers.get("content-disposition") ?? "";
+  const filename = /filename="([^"]+)"/.exec(cd)?.[1] ?? "deal_eng.gpkg";
+  const blob = await r.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  return filename;
 }

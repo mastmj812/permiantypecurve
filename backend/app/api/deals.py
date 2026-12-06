@@ -15,6 +15,7 @@ at most one deal via ``type_curves.deal_id``.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
@@ -23,12 +24,12 @@ import uuid
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
 
 import shapely
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -50,7 +51,16 @@ from app.api.type_curves import (
 from app.config import settings
 from app.core.logging import get_logger
 from app.core.slack import SlackPostError, post_webhook
-from app.db.models import BlueOxExport, Deal, Forecast, NormalizationBasis, TypeCurve, User, Well
+from app.db.models import (
+    BlueOxExport,
+    Deal,
+    DealLandPackage,
+    Forecast,
+    NormalizationBasis,
+    TypeCurve,
+    User,
+    Well,
+)
 from app.db.models.forecasts import Stream
 from app.db.models.production_monthly import ProductionMonthly
 from app.db.session import get_session
@@ -71,13 +81,22 @@ from app.exports.blueox import (
     refused_ratio_streams,
     water_basis_text,
 )
-from app.exports.blueox_gpkg import ContextWellMeta, GpkgContext
+from app.exports.blueox_gpkg import (
+    ContextWellMeta,
+    GpkgContext,
+    blueox_gpkg_filename,
+    build_blueox_gpkg,
+)
 from app.exports.blueox_gpkg_context import (
     LandUnit,
     analog_api10s,
     build_gpkg_context,
     context_api10s,
+    land_package_summary,
     match_land_units,
+    match_report,
+    read_land_units,
+    zone_bench,
 )
 from app.exports.blueox_notify import (
     block_reason,
@@ -156,6 +175,9 @@ router = APIRouter(prefix="/deals", tags=["deals"])
 log = get_logger("api.deals")
 
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+GPKG_MEDIA_TYPE = "application/geopackage+sqlite3"
+# Summit's package (218 units, tracts, 711 well-interest rows) is 0.6 MB.
+_LAND_PACKAGE_MAX_BYTES = 50 * 1024 * 1024
 
 
 # ============================ schemas ============================
@@ -2542,6 +2564,265 @@ def export_deal_blueox(
             "Content-Disposition": f'attachment; filename="{filename}"',
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# Blue Ox v2 handoff: Land's <Deal>_land.gpkg stored on the deal, the
+# unit-key review, and the <Deal>_eng.gpkg export. The v1 workbook path
+# above is untouched; the two exports run from the same saved config.
+# ---------------------------------------------------------------------------
+
+
+class LandPackageStatus(BaseModel):
+    present: bool
+    filename: str | None = None
+    sha256: str | None = None
+    uploaded_at: datetime | None = None
+    uploaded_by: str | None = None
+    n_units: int | None = None
+    units_by_basin: dict[str, int] = Field(default_factory=dict)
+    deal_codename: str | None = None  # Land's package_meta
+    as_of_date: str | None = None
+    schema_version: str | None = None
+    n_well_interest_wells: int | None = None
+
+
+def _land_status(pkg: DealLandPackage | None) -> LandPackageStatus:
+    if pkg is None:
+        return LandPackageStatus(present=False)
+    return LandPackageStatus(
+        present=True,
+        filename=pkg.filename,
+        sha256=pkg.sha256,
+        uploaded_at=pkg.uploaded_at,
+        uploaded_by=pkg.uploaded_by,
+        **(pkg.summary or {}),
+    )
+
+
+@router.get("/{deal_id}/land-package", response_model=LandPackageStatus)
+def get_land_package(
+    deal_id: uuid.UUID, session: Session = Depends(get_session)
+) -> LandPackageStatus:
+    _load_or_404(session, deal_id)
+    return _land_status(session.get(DealLandPackage, deal_id))
+
+
+@router.put("/{deal_id}/land-package", response_model=LandPackageStatus)
+async def put_land_package(
+    deal_id: uuid.UUID,
+    file: UploadFile = File(...),
+    session: Session = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> LandPackageStatus:
+    """Store Land's v2 package on the deal (replaces any earlier one).
+    Refused unless its `units` layer reads cleanly — a Portal-layout
+    file or a basin outside the contract never gets stored."""
+    _load_or_404(session, deal_id)
+    blob = await file.read(_LAND_PACKAGE_MAX_BYTES + 1)
+    if not blob:
+        raise HTTPException(status_code=422, detail="the uploaded file is empty")
+    if len(blob) > _LAND_PACKAGE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Land package is larger than 50 MB")
+    try:
+        summary = land_package_summary(blob)
+    except BlueOxContractError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    pkg = session.get(DealLandPackage, deal_id)
+    if pkg is None:
+        pkg = DealLandPackage(deal_id=deal_id)
+        session.add(pkg)
+    pkg.filename = (file.filename or "land.gpkg")[:255]
+    pkg.sha256 = hashlib.sha256(blob).hexdigest()
+    pkg.content = blob
+    pkg.summary = summary
+    pkg.uploaded_at = datetime.now(UTC)
+    pkg.uploaded_by = user.email
+    session.commit()
+    log.info(
+        "deal_land_package_stored",
+        id=str(deal_id),
+        filename=pkg.filename,
+        n_units=summary["n_units"],
+        bytes=len(blob),
+    )
+    return _land_status(pkg)
+
+
+@router.delete("/{deal_id}/land-package", status_code=204)
+def delete_land_package(deal_id: uuid.UUID, session: Session = Depends(get_session)) -> Response:
+    _load_or_404(session, deal_id)
+    pkg = session.get(DealLandPackage, deal_id)
+    if pkg is not None:
+        session.delete(pkg)
+        session.commit()
+    return Response(status_code=204)
+
+
+class BlueOxUnitCandidate(BaseModel):
+    unit_id: str
+    overlap: float
+
+
+class BlueOxUnitRow(BaseModel):
+    """One selected narvi scenario against Land's units."""
+
+    deal_id: str
+    scenario_id: str
+    unit_id: str | None  # the Land unit this scenario resolves to
+    unit_label: str | None
+    basin: str | None
+    overlap: float | None  # outline intersection-over-union, 0..1
+    stated: bool  # unit_id typed on the scenario (wins over the outline)
+    problem: str | None
+    candidates: list[BlueOxUnitCandidate]
+
+
+class BlueOxZoneKeyRow(BaseModel):
+    zone_name: str | None
+    bench: str | None
+    problem: str | None
+
+
+class BlueOxUnitsResponse(BaseModel):
+    land_package: LandPackageStatus
+    units: list[BlueOxUnitRow]
+    zones: list[BlueOxZoneKeyRow]
+    ready: bool  # every unit and zone bench resolved (the export may still refuse on data)
+
+
+def _stored_land_units(pkg: DealLandPackage | None) -> list[LandUnit]:
+    if pkg is None:
+        raise HTTPException(
+            status_code=400,
+            detail="no Land package on this deal — store Land's <Deal>_land.gpkg first",
+        )
+    try:
+        return read_land_units(pkg.content)
+    except BlueOxContractError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/{deal_id}/blueox-units", response_model=BlueOxUnitsResponse)
+def get_blueox_units(
+    deal_id: uuid.UUID, session: Session = Depends(get_session)
+) -> BlueOxUnitsResponse:
+    """The v2 keys the SAVED config resolves to, before any export: each
+    selected scenario's Land unit (outline overlap, or the stated id)
+    and each zone's canonical bench. Read-only."""
+    deal = _load_or_404(session, deal_id)
+    pkg = session.get(DealLandPackage, deal_id)
+    status = _land_status(pkg)
+    if not deal.blueox_config:
+        return BlueOxUnitsResponse(land_package=status, units=[], zones=[], ready=False)
+    cfg = BlueOxExportRequest.model_validate(deal.blueox_config)
+    _resolve_zone_names(session, cfg.zones, fallback_to_curve=True)
+    zones = []
+    for spec in cfg.zones:
+        bench, problem = zone_bench(spec.benches, spec.bench)
+        zones.append(BlueOxZoneKeyRow(zone_name=spec.zone_name, bench=bench, problem=problem))
+    units: list[BlueOxUnitRow] = []
+    if pkg is not None and cfg.narvi_selections:
+        land_units = _stored_land_units(pkg)
+        by_dsu = {f"{s.deal_id}/{s.scenario_id}": s for s in cfg.narvi_selections}
+        try:
+            with contextmanager(get_warehouse_session)() as wh:
+                aoi_wkb = fetch_narvi_scenario_aois(
+                    wh, [(s.deal_id, s.scenario_id) for s in cfg.narvi_selections]
+                )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502, detail=f"narvi unit outline fetch failed: {exc}"
+            ) from exc
+        report = match_report(
+            list(by_dsu),
+            {d: shapely.from_wkb(w) for d, w in aoi_wkb.items()},
+            land_units,
+            {d: s.unit_id for d, s in by_dsu.items() if s.unit_id},
+        )
+        for m in report:
+            sel = by_dsu[m.dsu_id]
+            units.append(
+                BlueOxUnitRow(
+                    deal_id=sel.deal_id,
+                    scenario_id=sel.scenario_id,
+                    unit_id=m.unit.unit_id if m.unit else None,
+                    unit_label=m.unit.unit_label if m.unit else None,
+                    basin=m.unit.basin if m.unit else None,
+                    overlap=m.overlap,
+                    stated=m.stated,
+                    problem=m.problem,
+                    candidates=[
+                        BlueOxUnitCandidate(unit_id=u, overlap=iou) for u, iou in m.candidates
+                    ],
+                )
+            )
+    ready = (
+        pkg is not None
+        and len(units) == len(cfg.narvi_selections)
+        and all(u.problem is None for u in units)
+        and all(z.problem is None for z in zones)
+    )
+    return BlueOxUnitsResponse(land_package=status, units=units, zones=zones, ready=ready)
+
+
+@router.post("/{deal_id}/blueox-export.gpkg")
+def export_deal_blueox_gpkg(
+    deal_id: uuid.UUID,
+    allow_stale: bool = False,
+    session: Session = Depends(get_session),
+) -> Response:
+    """Cut the v2 engineering drop (`<Deal>_eng.gpkg`) from the SAVED
+    config and the Land package stored on the deal. Same staleness gate
+    as the workbook. Not written to the export log: "Notify Blue Ox"
+    keeps naming the governing workbook until v2 is the format of
+    record."""
+    deal = _load_or_404(session, deal_id)
+    if not deal.blueox_config:
+        raise HTTPException(status_code=400, detail="deal has no saved blue ox config")
+    req = BlueOxExportRequest.model_validate(deal.blueox_config)
+    stale = [s for s in _scenario_status(req.narvi_selections) if s["stale"]]
+    if stale and not allow_stale:
+        raise HTTPException(
+            status_code=409,
+            detail="narvi scenarios changed since the config was saved: "
+            + ", ".join(f"{s['deal_id']}/{s['scenario_id']}" for s in stale)
+            + " — re-save the config to re-pin, or pass allow_stale=true",
+        )
+    pkg = session.get(DealLandPackage, deal_id)
+    land_units = _stored_land_units(pkg)
+    export_date = datetime.now(UTC).date()
+    data = _collect_blueox_data(session, deal, req, export_date)
+    # The pair is named by Land's codename (<Deal>_land.gpkg ->
+    # <Deal>_eng.gpkg) when the package states one.
+    land_codename = ((pkg.summary if pkg else None) or {}).get("deal_codename")
+    codename = str(land_codename).strip() if land_codename else req.codename
+    filename = blueox_gpkg_filename(codename)
+    data = replace(
+        data,
+        codename=codename,
+        governing_export=f"deal {deal.name} ({deal.id}) — {filename} {export_date.isoformat()}",
+    )
+    try:
+        ctx = _collect_gpkg_context(session, req, data, land_units)
+        content = build_blueox_gpkg(data, ctx)
+    except BlueOxContractError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    log.info(
+        "deal_blueox_gpkg_exported",
+        id=str(deal_id),
+        codename=codename,
+        n_zones=len(data.zones),
+        n_units=len({u.unit_id for u in ctx.unit_keys.values()}),
+        land_sha256=pkg.sha256 if pkg else None,
+        bytes=len(content),
+    )
+    return Response(
+        content=content,
+        media_type=GPKG_MEDIA_TYPE,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
 
 
 # ---------------------------------------------------------------------------

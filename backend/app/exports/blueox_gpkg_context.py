@@ -150,48 +150,133 @@ def _iou(a: BaseGeometry, b: BaseGeometry) -> float:
     return a.intersection(b).area / union if union > 0 else 0.0
 
 
+@dataclass(frozen=True)
+class UnitMatch:
+    """How one of our DSUs resolved against Land's units — the review
+    row. ``unit`` is None when it did not; ``problem`` then says why and
+    ``candidates`` names the closest Land units with their overlap."""
+
+    dsu_id: str
+    unit: LandUnit | None
+    overlap: float | None  # IoU of the outline match; None when stated / no outline
+    stated: bool
+    problem: str | None = None
+    candidates: tuple[tuple[str, float], ...] = ()
+
+
+def match_report(
+    dsu_ids: Sequence[str],
+    aois: Mapping[str, BaseGeometry],
+    units: Sequence[LandUnit],
+    stated: Mapping[str, str] | None = None,
+) -> list[UnitMatch]:
+    """One :class:`UnitMatch` per DSU, in the order given. A ``stated``
+    unit_id wins and must exist in Land's layer; otherwise the best IoU
+    of the DSU's outline must reach :data:`MATCH_MIN_IOU`."""
+    by_id = {u.unit_id: u for u in units}
+    out: list[UnitMatch] = []
+    for dsu_id in dsu_ids:
+        aoi = aois.get(dsu_id)
+        scored: list[tuple[float, LandUnit]] = []
+        if aoi is not None and not aoi.is_empty:
+            shape = aoi if aoi.is_valid else shapely.make_valid(aoi)
+            scored = sorted(
+                ((_iou(shape, u.geom), u) for u in units), key=lambda t: (-t[0], t[1].unit_id)
+            )
+        has_aoi = aoi is not None and not aoi.is_empty
+        near = tuple((u.unit_id, iou) for iou, u in scored[:3] if iou > 0)
+        want = ((stated or {}).get(dsu_id) or "").strip()
+        if want:
+            unit = by_id.get(want)
+            overlap = next((iou for iou, u in scored if u.unit_id == want), None)
+            problem = (
+                None
+                if unit is not None
+                else f"{dsu_id}: stated unit_id {want!r} is not in Land's units layer"
+            )
+            out.append(UnitMatch(dsu_id, unit, overlap, True, problem, near))
+            continue
+        if not has_aoi:
+            problem = f"{dsu_id}: the scenario has no unit outline — state its unit_id"
+            out.append(UnitMatch(dsu_id, None, None, False, problem))
+            continue
+        best_iou, best = scored[0] if scored else (0.0, None)
+        if best is not None and best_iou >= MATCH_MIN_IOU:
+            out.append(UnitMatch(dsu_id, best, best_iou, False, None, near))
+            continue
+        problem = (
+            f"{dsu_id}: no Land unit matches this unit's outline "
+            f"(needs {MATCH_MIN_IOU:.0%} overlap; closest: "
+            + (", ".join(f"{u} ({iou:.0%})" for u, iou in near) if near else "none overlap")
+            + ") — state its unit_id on the scenario"
+        )
+        out.append(UnitMatch(dsu_id, None, best_iou if scored else None, False, problem, near))
+    return out
+
+
 def match_land_units(
     aois: Mapping[str, BaseGeometry],
     units: Sequence[LandUnit],
     stated: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, LandUnit], list[str]]:
     """Each of our DSUs (``dsu_id`` -> its unit polygon, WGS84) -> the
-    Land unit it IS. A ``stated`` unit_id wins and must exist in Land's
-    layer; otherwise the best IoU must reach :data:`MATCH_MIN_IOU`.
-    Returns the matches and one message per DSU left without one."""
-    by_id = {u.unit_id: u for u in units}
-    out: dict[str, LandUnit] = {}
-    errors: list[str] = []
-    for dsu_id in sorted(set(aois) | set(stated or {})):
-        want = (stated or {}).get(dsu_id)
-        if want:
-            unit = by_id.get(want.strip())
-            if unit is None:
-                errors.append(f"{dsu_id}: stated unit_id {want!r} is not in Land's units layer")
-            else:
-                out[dsu_id] = unit
-            continue
-        aoi = aois[dsu_id]
-        if aoi.is_empty:
-            errors.append(f"{dsu_id}: the scenario has no unit outline — state its unit_id")
-            continue
-        if not aoi.is_valid:
-            aoi = shapely.make_valid(aoi)
-        scored = sorted(
-            ((_iou(aoi, u.geom), u) for u in units), key=lambda t: (-t[0], t[1].unit_id)
-        )
-        best_iou, best = scored[0] if scored else (0.0, None)
-        if best is not None and best_iou >= MATCH_MIN_IOU:
-            out[dsu_id] = best
-            continue
-        near = [f"{u.unit_id} ({iou:.0%})" for iou, u in scored[:3] if iou > 0]
-        errors.append(
-            f"{dsu_id}: no Land unit matches this unit's outline "
-            f"(needs {MATCH_MIN_IOU:.0%} overlap; closest: "
-            + (", ".join(near) if near else "none overlap")
-            + ") — state its unit_id on the scenario"
-        )
-    return out, errors
+    Land unit it IS (:func:`match_report`). Returns the matches and one
+    message per DSU left without one."""
+    report = match_report(sorted(set(aois) | set(stated or {})), aois, units, stated)
+    return (
+        {m.dsu_id: m.unit for m in report if m.unit is not None},
+        [m.problem for m in report if m.problem],
+    )
+
+
+def land_package_summary(blob: bytes) -> dict[str, Any]:
+    """What a stored Land package holds, for display: unit count per
+    basin and the package's own ``package_meta`` (codename, as-of date,
+    schema version). Validates the ``units`` layer on the way
+    (:func:`read_land_units`)."""
+    units = read_land_units(blob)
+    meta: dict[str, str] = {}
+    n_well_interests: int | None = None
+    fd, path = tempfile.mkstemp(suffix=".gpkg")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(blob)
+        conn = sqlite3.connect(path)
+        try:
+            tables = {
+                str(r[0]).lower()
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            }
+            if "package_meta" in tables:
+                meta = {
+                    str(k): str(v)
+                    for k, v in conn.execute("SELECT key, value FROM package_meta")
+                    if k is not None and v is not None
+                }
+            if "well_interests" in tables:
+                n_well_interests = int(
+                    conn.execute("SELECT count(DISTINCT api10) FROM well_interests").fetchone()[0]
+                )
+        except sqlite3.DatabaseError:
+            meta = {}
+        finally:
+            conn.close()
+    finally:
+        os.unlink(path)
+    return {
+        "n_units": len(units),
+        "units_by_basin": dict(sorted(Counter(u.basin for u in units).items())),
+        "deal_codename": meta.get("deal_codename"),
+        "as_of_date": meta.get("as_of_date"),
+        "schema_version": meta.get("schema_version"),
+        "n_well_interest_wells": n_well_interests,
+    }
+
+
+def zone_bench(benches: Sequence[str], stated: str | None) -> tuple[str | None, str | None]:
+    """(canonical bench, problem) of one zone, from config alone."""
+    bench, why = _zone_bench("", benches, stated)
+    return bench, (why.replace("zone '' ", "").replace("zone '': ", "") or None) if why else None
 
 
 def _zone_bench(zone: str, benches: Sequence[str], stated: str | None) -> tuple[str | None, str]:
