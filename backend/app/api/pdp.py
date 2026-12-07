@@ -20,6 +20,8 @@
   GET    /api/deals/{id}/pdp/monthly/forecasts/{api10}/{stream}/series
   PATCH  /api/deals/{id}/pdp/monthly/forecasts/{api10}/{stream}   manual params, revert, lock
   POST   /api/deals/{id}/pdp/monthly/forecasts/{api10}/{stream}/suggest   Di from same-bench offsets
+  GET    /api/deals/{id}/pdp/monthly/ducs               DUC interest wells + curve assignments
+  PUT    /api/deals/{id}/pdp/monthly/ducs/{api10}       assign / clear a DUC's type curve
   POST   /api/deals/{id}/pdp/monthly/lock               lock / unlock wells
   POST   /api/deals/{id}/pdp/monthly/exclude            keep wells out of the v2 package
 
@@ -549,6 +551,44 @@ def suggest_pdp_monthly(
     deal = _deal(session, deal_id)
     with _monthly_errors():
         return pdp_monthly.suggest_manual(session, deal, api10, stream)
+
+
+class DucBody(BaseModel):
+    # null clears the assignment
+    zone_name: str | None = None
+    producing_lateral_ft: float | None = Field(default=None, gt=0)
+    drilled_lateral_ft: float | None = Field(default=None, gt=0)
+    til_month: str | None = Field(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+@router.get("/deals/{deal_id}/pdp/monthly/ducs")
+def list_pdp_ducs(
+    deal_id: uuid.UUID, session: Session = Depends(get_session)
+) -> list[dict[str, Any]]:
+    """The deal's DUC interest wells and their type-curve assignments."""
+    return pdp_monthly.duc_rows(session, _deal(session, deal_id))
+
+
+@router.put("/deals/{deal_id}/pdp/monthly/ducs/{api10}")
+def put_pdp_duc(
+    deal_id: uuid.UUID, api10: str, body: DucBody, session: Session = Depends(get_session)
+) -> dict[str, Any]:
+    """Assign one of the drop's zone curves to a DUC (or clear it). A DUC
+    has no decline to forecast: the v2 package carries it as a
+    `status = duc` row keyed to this curve, with both lateral lengths and
+    an optional TIL month. Checked against the drop when it is cut."""
+    deal = _deal(session, deal_id)
+    with _monthly_errors():
+        got = pdp_monthly.set_duc(
+            session,
+            deal,
+            api10,
+            zone_name=body.zone_name,
+            producing_lateral_ft=body.producing_lateral_ft,
+            drilled_lateral_ft=body.drilled_lateral_ft,
+            til_month=body.til_month,
+        )
+    return {"api10": api10, "assignment": got}
 
 
 @router.post("/deals/{deal_id}/pdp/monthly/lock")

@@ -223,3 +223,24 @@ def test_a_zone_across_two_basins_is_refused() -> None:
             unit_matches=matches,
             plan_ids={DSU_A: "plan_10363", DSU_B: "plan_58226"},
         )
+
+
+def test_a_well_goes_to_the_drop_unit_holding_most_of_its_lateral() -> None:
+    from shapely.geometry import box
+
+    from app.exports.blueox_gpkg_context import LandUnit, units_by_lateral_overlap
+
+    outer = LandUnit("U-OUTER", "outer", "delaware", box(0, 0, 1, 2))
+    nested = LandUnit("U-NESTED", "nested", "delaware", box(0, 0, 1, 1.9))
+    east = LandUnit("U-EAST", "east", "delaware", box(1, 0, 2, 2))
+    sticks = {
+        "A": "LINESTRING(0.5 0, 0.5 2)",  # fully in OUTER, 95 % in NESTED
+        "B": "LINESTRING(0.9 1, 1.3 1)",  # 25 % in OUTER, 75 % in EAST
+        "C": "LINESTRING(5 5, 6 6)",  # nowhere
+        "D": None,
+    }
+    got = units_by_lateral_overlap(sticks, [outer, nested, east])
+    assert got["A"] == ("U-OUTER", 1.0) and got["B"][0] == "U-EAST" and set(got) == {"A", "B"}
+    # Land's units can nest: narrowed to the drop's own units the answer is unambiguous
+    only = units_by_lateral_overlap(sticks, [outer, nested, east], {"U-NESTED"})
+    assert only["A"][0] == "U-NESTED" and only["A"][1] == pytest.approx(0.95) and "B" not in only

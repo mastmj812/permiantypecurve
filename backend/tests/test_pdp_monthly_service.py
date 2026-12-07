@@ -423,3 +423,104 @@ def test_a_texas_well_with_water_writes_its_water_volumes() -> None:
     block = pdp_gpkg.assemble_block(_session([], [row], [_HDR]), _DEAL, {})  # type: ignore[arg-type]
     (w,) = block.wells
     assert w.state == "TX" and w.water_bbl is not None and w.water_bbl[0] > w.water_bbl[24] > 0
+
+
+# --- DUCs: a type curve, not a decline ------------------------------------------
+
+
+def _duc_row(api10: str, assignment: dict[str, Any] | None = None) -> SimpleNamespace:
+    row = _skipped(api10, monthly.SKIP_DUC)
+    row.duc = assignment
+    return row
+
+
+def test_assigning_and_clearing_a_duc_curve() -> None:
+    duc, producer = _duc_row("4232955555"), _monthly_row("4232912345")
+    session = MagicMock()
+    session.get.side_effect = lambda _m, key: {"4232955555": duc, "4232912345": producer}.get(
+        key[1]
+    )
+    got = monthly.set_duc(
+        session,
+        _DEAL,  # type: ignore[arg-type]
+        "4232955555",
+        zone_name="WCB_1_S",
+        producing_lateral_ft=10_150.0,
+        drilled_lateral_ft=10_400.0,
+        til_month="2027-03",
+    )
+    assert (
+        got
+        == duc.duc
+        == {
+            "zone_name": "WCB_1_S",
+            "producing_lateral_ft": 10_150.0,
+            "drilled_lateral_ft": 10_400.0,
+            "til_month": "2027-03",
+        }
+    )
+    with pytest.raises(monthly.PdpMonthlyError, match="needs drilled_lateral_ft > 0"):
+        monthly.set_duc(session, _DEAL, "4232955555", zone_name="X", producing_lateral_ft=1.0)  # type: ignore[arg-type]
+    with pytest.raises(monthly.PdpMonthlyError, match="is not a DUC"):
+        monthly.set_duc(session, _DEAL, "4232912345", zone_name="X")  # type: ignore[arg-type]
+    assert monthly.set_duc(session, _DEAL, "4232955555", zone_name=None) is None  # type: ignore[arg-type]
+    assert duc.duc is None
+
+
+def test_assigned_ducs_ride_the_block_as_curve_keyed_rows() -> None:
+    assignment = {
+        "zone_name": "WCB_1_S",
+        "producing_lateral_ft": 10_150.0,
+        "drilled_lateral_ft": 10_400.0,
+        "til_month": None,
+    }
+    producer = _monthly_row("4232912345")
+    ducs = [
+        _duc_row("4232955555", assignment),
+        _duc_row("4232955556"),  # no curve yet
+        _duc_row("4232955557", {**assignment, "til_month": "2027-03"}),
+    ]
+    ducs[2].excluded = True  # left out by the engineer
+    hdrs = [(a, *_HDR[1:]) for a in ("4232912345", "4232955555")]
+    s = MagicMock()
+    calls = {"n": 0}
+
+    def _execute(_stmt: Any) -> MagicMock:
+        # first query = the daily forecasts (none); every later row query = the monthly table
+        calls["n"] += 1
+        r = MagicMock()
+        r.scalars.return_value = [] if calls["n"] == 1 else [producer, *ducs]
+        r.all.return_value = hdrs
+        return r
+
+    s.execute.side_effect = _execute
+    block = pdp_gpkg.assemble_block(
+        s,
+        _DEAL,  # type: ignore[arg-type]
+        {},
+        export_month="2026-12",
+        duc_units={"4232955555": "U-0000058226"},
+    )
+    assert [(w.api10, w.status) for w in block.wells] == [
+        ("4232912345", "producing"),
+        ("4232955555", "duc"),
+    ]
+    d = block.wells[1]
+    assert (d.curve_id, d.til_month, d.forecast_start_month) == ("WCB_1_S", None, "2026-12")
+    assert (d.producing_lateral_ft, d.drilled_lateral_ft) == (10_150.0, 10_400.0)
+    assert (list(d.oil_bbl), list(d.gas_mcf), d.water_bbl, d.data_through_month) == (
+        [],
+        [],
+        None,
+        None,
+    )
+    assert d.unit_id == "U-0000058226" and d.downtime_applied is False
+    m = dict(block.manifest)
+    assert m["pdp_forecast_wells"] == "1"  # DUCs are counted apart
+    assert (m["pdp_duc_wells"], m["pdp_duc_wells_without_curve"]) == ("1", "2")
+    assert m["pdp_duc_curves"] == "WCB_1_S x1" and "no monthly volumes" in m["pdp_duc_basis"]
+
+
+def test_a_rerun_carries_the_duc_assignment() -> None:
+    assert monthly.is_duc(_duc_row("4232955555"))  # type: ignore[arg-type]
+    assert not monthly.is_duc(_skipped("4232955556", method.SKIP_SHORT))  # type: ignore[arg-type]

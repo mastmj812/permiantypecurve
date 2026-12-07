@@ -97,6 +97,7 @@ from app.exports.blueox_gpkg_context import (
     match_land_units,
     match_report,
     read_land_units,
+    units_by_lateral_overlap,
     zone_bench,
 )
 from app.exports.blueox_notify import (
@@ -146,6 +147,7 @@ from app.exports.zone_name import default_zone_name, zone_name_error
 from app.forecasting.fit import _stream_di_hi, detect_at_bound
 from app.forecasting.types import ForecastConfig
 from app.pdp import gpkg as pdp_gpkg
+from app.pdp import monthly as pdp_monthly
 from app.pdp.export import PdpExportError
 from app.pdp.service import PdpConfigError
 from app.type_curves.aggregate import PERCENTILE_KEYS
@@ -2705,6 +2707,8 @@ class BlueOxPdpStatus(BaseModel):
     n_monthly_signed: int = 0
     n_monthly_manual: int = 0
     n_monthly_excluded: int = 0
+    n_ducs: int = 0
+    n_ducs_assigned: int = 0
 
 
 class BlueOxUnitsResponse(BaseModel):
@@ -2750,6 +2754,8 @@ def get_blueox_units(
         n_monthly_signed=ps.n_monthly_signed,
         n_monthly_manual=ps.n_monthly_manual,
         n_monthly_excluded=ps.n_monthly_excluded,
+        n_ducs=ps.n_ducs,
+        n_ducs_assigned=ps.n_ducs_assigned,
     )
     if not deal.blueox_config:
         return BlueOxUnitsResponse(land_package=status, pdp=pdp, units=[], zones=[], ready=False)
@@ -2804,6 +2810,124 @@ def get_blueox_units(
     return BlueOxUnitsResponse(land_package=status, pdp=pdp, units=units, zones=zones, ready=ready)
 
 
+class BlueOxDucZone(BaseModel):
+    zone_name: str
+    in_unit: bool  # the zone has planned locations in the DUC's own unit
+
+
+class BlueOxDucRow(BaseModel):
+    """One DUC interest well and the curves it could take."""
+
+    api10: str
+    well_name: str | None
+    operator: str | None
+    basin: str | None
+    bench: str | None
+    lateral_ft: float | None
+    tvd_ft: float | None
+    nri: float | None
+    wi: float | None
+    unit_id: str | None  # Land unit of the drop holding >= 30 % of the lateral
+    unit_overlap: float | None
+    # the drop's zones on the DUC's own basin + bench; in-unit ones first
+    zones: list[BlueOxDucZone]
+    suggested_zone: str | None  # the one in-unit zone, when there is exactly one
+    # planned (PUD / UPSIDE) locations the drop already carries on this
+    # bench in this unit — a DUC row on top of them can count a slot twice
+    planned_same_bench_in_unit: int = 0
+    assignment: dict[str, Any] | None
+    problem: str | None
+
+
+@router.get("/{deal_id}/blueox-ducs", response_model=list[BlueOxDucRow])
+def get_blueox_ducs(
+    deal_id: uuid.UUID, session: Session = Depends(get_session)
+) -> list[BlueOxDucRow]:
+    """The deal's DUC interest wells against the SAVED drop: which Land
+    unit each sits in and which of the drop's curves share its basin and
+    bench. A DUC has no decline to forecast — the v2 package carries it
+    as a `status = duc` row keyed to the curve assigned here
+    (`PUT /deals/{id}/pdp/monthly/ducs/{api10}`). Read-only; assembles
+    the drop, so it takes as long as an export."""
+    deal = _load_or_404(session, deal_id)
+    ducs = pdp_monthly.duc_rows(session, deal)
+    if not ducs:
+        return []
+    if not deal.blueox_config:
+        raise HTTPException(status_code=400, detail="deal has no saved blue ox config")
+    req = BlueOxExportRequest.model_validate(deal.blueox_config)
+    land_units = _stored_land_units(session.get(DealLandPackage, deal_id))
+    data = _collect_blueox_data(session, deal, req, datetime.now(UTC).date())
+    try:
+        ctx = _collect_gpkg_context(session, req, data, land_units)
+    except BlueOxContractError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    drop_units = {u.unit_id for u in ctx.unit_keys.values()}
+    where = units_by_lateral_overlap(
+        {d["api10"]: d["wellstick_wkt"] for d in ducs}, land_units, drop_units
+    )
+    zone_units: dict[str, set[str]] = {}
+    planned: dict[tuple[str, str, str], int] = {}  # (unit, basin, bench) -> planned locations
+    for z in data.zones:
+        key = ctx.zone_keys.get(z.zone_name)
+        zone_units[z.zone_name] = set()
+        for inv in z.inventory:
+            uk = ctx.unit_keys.get(inv.dsu_id or "")
+            if uk is None:
+                continue
+            zone_units[z.zone_name].add(uk.unit_id)
+            if key is not None and inv.category != "PDP":
+                k = (uk.unit_id, key.basin, key.bench)
+                planned[k] = planned.get(k, 0) + 1
+    out: list[BlueOxDucRow] = []
+    for d in ducs:
+        unit, frac = where.get(d["api10"], (None, None))
+        same = [
+            name
+            for name, key in ctx.zone_keys.items()
+            if key.basin == d["basin"] and key.bench == d["bench"]
+        ]
+        zones = sorted(
+            (BlueOxDucZone(zone_name=n, in_unit=unit in zone_units.get(n, set())) for n in same),
+            key=lambda z: (not z.in_unit, z.zone_name),
+        )
+        in_unit = [z.zone_name for z in zones if z.in_unit]
+        current = (d["assignment"] or {}).get("zone_name")
+        problem = None
+        if current and current not in ctx.zone_keys:
+            problem = f"assigned curve {current!r} is no longer a zone of this drop"
+        elif current and ctx.zone_keys[current].basin != d["basin"]:
+            problem = f"assigned curve {current!r} is a {ctx.zone_keys[current].basin} curve"
+        elif not zones:
+            problem = (
+                f"the drop has no {d['basin']} {d['bench']} curve — any curve of the basin can "
+                "be assigned, or add a zone"
+            )
+        out.append(
+            BlueOxDucRow(
+                api10=d["api10"],
+                well_name=d["well_name"],
+                operator=d["operator"],
+                basin=d["basin"],
+                bench=d["bench"],
+                lateral_ft=d["lateral_ft"],
+                tvd_ft=d["tvd_ft"],
+                nri=d["nri"],
+                wi=d["wi"],
+                unit_id=unit,
+                unit_overlap=frac,
+                zones=zones,
+                suggested_zone=in_unit[0] if len(in_unit) == 1 else None,
+                planned_same_bench_in_unit=planned.get(
+                    (unit or "", str(d["basin"]), str(d["bench"])), 0
+                ),
+                assignment=d["assignment"],
+                problem=problem,
+            )
+        )
+    return out
+
+
 @router.post("/{deal_id}/blueox-export.gpkg")
 def export_deal_blueox_gpkg(
     deal_id: uuid.UUID,
@@ -2856,7 +2980,19 @@ def export_deal_blueox_gpkg(
                 ]
                 if inv.dsu_id in ctx.unit_keys
             }
-            pdp = pdp_gpkg.assemble_block(session, deal, in_drop)
+            ducs = pdp_monthly.duc_rows(session, deal)
+            duc_units = units_by_lateral_overlap(
+                {d["api10"]: d["wellstick_wkt"] for d in ducs},
+                land_units,
+                {u.unit_id for u in ctx.unit_keys.values()},
+            )
+            pdp = pdp_gpkg.assemble_block(
+                session,
+                deal,
+                in_drop,
+                export_month=export_date.strftime("%Y-%m"),
+                duc_units={a: u for a, (u, _f) in duc_units.items()},
+            )
         content = build_blueox_gpkg(data, ctx, pdp)
     except (BlueOxContractError, PdpExportError, PdpConfigError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

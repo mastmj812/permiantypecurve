@@ -416,3 +416,36 @@ def analog_api10s(data: BlueOxExportData) -> list[str]:
     return sorted(
         {str(r[_api_col_index(z.analog_headers)]) for z in data.zones for r in z.analog_rows}
     )
+
+
+IN_UNIT_MIN_FRACTION = 0.30  # the suite's in-unit membership rule (>= 30 % of the lateral)
+
+
+def units_by_lateral_overlap(
+    wellsticks: Mapping[str, str | None],
+    units: Sequence[LandUnit],
+    allowed: set[str] | None = None,
+) -> dict[str, tuple[str, float]]:
+    """api10 -> (Land unit_id, fraction of the lateral inside it): the
+    unit holding the most of each wellstick (WKT), when that is at least
+    :data:`IN_UNIT_MIN_FRACTION`. ``allowed`` narrows the search to the
+    drop's own units — Land's units can nest, and a well then sits fully
+    inside two of them. Co-extent overlap, never distance."""
+    pool = [u for u in units if allowed is None or u.unit_id in allowed]
+    out: dict[str, tuple[str, float]] = {}
+    for api10, text in wellsticks.items():
+        if not text:
+            continue
+        line = shapely.from_wkt(text)
+        if line.is_empty or line.length <= 0:
+            continue
+        best: tuple[float, str] | None = None
+        for u in pool:
+            if not u.geom.intersects(line):
+                continue
+            frac = float(u.geom.intersection(line).length / line.length)
+            if best is None or (frac, u.unit_id) > best:
+                best = (frac, u.unit_id)
+        if best is not None and best[0] >= IN_UNIT_MIN_FRACTION:
+            out[api10] = (best[1], best[0])
+    return out

@@ -205,7 +205,7 @@ def run(session: Session, deal: Deal) -> dict[str, Any]:
             select(PdpMonthlyForecast).where(PdpMonthlyForecast.deal_id == deal.id)
         ).scalars()
     }
-    carried = {a: (r.excluded, _kept(r)) for a, r in old.items()}
+    carried = {a: (r.excluded, _kept(r), r.duc) for a, r in old.items()}
     session.execute(delete(PdpMonthlyForecast).where(PdpMonthlyForecast.deal_id == deal.id))
     for r in old.values():
         session.expunge(r)
@@ -214,7 +214,7 @@ def run(session: Session, deal: Deal) -> dict[str, Any]:
     n_kept = 0
     for api10 in api10s:
         own = interests[api10]
-        excluded, keep = carried.get(api10, (False, {}))
+        excluded, keep, duc = carried.get(api10, (False, {}, None))
         row = PdpMonthlyForecast(
             deal_id=deal.id,
             api10=api10,
@@ -225,6 +225,7 @@ def run(session: Session, deal: Deal) -> dict[str, Any]:
             nri=own["nri"],
             wi=own["wi"],
             excluded=excluded,
+            duc=duc,
         )
         _apply(row, _forecast_one(api10, wells.get(api10), frames.get(api10), as_of, keep))
         if row.status == STATUS_SKIPPED:
@@ -846,3 +847,97 @@ def suggest_manual(session: Session, deal: Deal, api10: str, stream: str) -> dic
         "effective_decline": effective_decline(got.di, got.b),
         "basis": basis,
     }
+
+
+# ---------------------------------------------------------------------------
+# DUCs: a drilled, uncompleted interest well gets a type curve, not a decline
+# ---------------------------------------------------------------------------
+
+
+def is_duc(row: PdpMonthlyForecast) -> bool:
+    return row.status == STATUS_SKIPPED and row.skip_reason == SKIP_DUC
+
+
+def duc_rows(session: Session, deal: Deal) -> list[dict[str, Any]]:
+    """The deal's DUC interest wells with their headers and the curve
+    assignment, if any. Largest NRI first."""
+    rows = [
+        r
+        for r in session.execute(
+            select(PdpMonthlyForecast).where(PdpMonthlyForecast.deal_id == deal.id)
+        ).scalars()
+        if is_duc(r)
+    ]
+    hdrs = {
+        w[0]: w
+        for w in session.execute(
+            select(
+                Well.api10,
+                Well.name,
+                Well.operator,
+                Well.basin_blueox,
+                Well.formation_blueox,
+                Well.county,
+                Well.lateral_ft,
+                Well.tvd_ft,
+                func.ST_AsText(Well.wellstick),
+            ).where(Well.api10.in_([r.api10 for r in rows]))
+        ).all()
+    }
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        h = hdrs.get(r.api10)
+        out.append(
+            {
+                "api10": r.api10,
+                "well_name": h[1] if h else None,
+                "operator": h[2] if h else None,
+                "basin": h[3] if h else None,
+                "bench": h[4] if h else None,
+                "county": h[5] if h else None,
+                "lateral_ft": h[6] if h else None,
+                "tvd_ft": h[7] if h else None,
+                "wellstick_wkt": h[8] if h else None,
+                "nri": r.nri,
+                "wi": r.wi,
+                "excluded": bool(r.excluded),
+                "assignment": dict(r.duc) if r.duc else None,
+            }
+        )
+    out.sort(key=lambda d: (-float(d["nri"] or 0.0), str(d["api10"])))
+    return out
+
+
+def set_duc(
+    session: Session,
+    deal: Deal,
+    api10: str,
+    *,
+    zone_name: str | None,
+    producing_lateral_ft: float | None = None,
+    drilled_lateral_ft: float | None = None,
+    til_month: str | None = None,
+) -> dict[str, Any] | None:
+    """Assign (or, with ``zone_name`` None, clear) a DUC's type curve.
+    Whether the zone exists in the drop and matches the well's basin is
+    checked when the package is cut — the config can change in between."""
+    row = session.get(PdpMonthlyForecast, (deal.id, api10))
+    if row is None or not is_duc(row):
+        raise PdpMonthlyError(f"{api10} is not a DUC among this deal's interest wells")
+    if zone_name is None:
+        row.duc = None
+    else:
+        for name, v in (
+            ("producing_lateral_ft", producing_lateral_ft),
+            ("drilled_lateral_ft", drilled_lateral_ft),
+        ):
+            if v is None or not v > 0:
+                raise PdpMonthlyError(f"{api10}: a DUC needs {name} > 0")
+        row.duc = {
+            "zone_name": zone_name,
+            "producing_lateral_ft": float(producing_lateral_ft or 0.0),
+            "drilled_lateral_ft": float(drilled_lateral_ft or 0.0),
+            "til_month": til_month,
+        }
+    session.commit()
+    return dict(row.duc) if row.duc else None
