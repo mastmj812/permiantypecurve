@@ -43,8 +43,19 @@ function streamRows(w: QueueWell): PdpRow[] {
   return Object.values(w.byStream).filter((r): r is PdpRow => r !== undefined);
 }
 
+/** Streams that carry a forecast (a "none" placeholder does not). */
+function forecastRows(w: QueueWell): PdpRow[] {
+  return streamRows(w).filter((r) => r.method !== "none");
+}
+
+/** Monthly source: the well has no forecast on any stream — it is not in
+ *  the drop until the engineer sets one by hand. */
+export function unforecast(w: QueueWell): boolean {
+  return streamRows(w).length > 0 && forecastRows(w).length === 0;
+}
+
 export function wellStatus(w: QueueWell): WellStatus {
-  const rows = streamRows(w);
+  const rows = forecastRows(w);
   const n = rows.filter((r) => r.locked).length;
   if (rows.length > 0 && n === rows.length) return "signed";
   return n > 0 ? "partial" : "open";
@@ -77,7 +88,13 @@ export function nextUnsigned(
     current === null ? -1 : queue.findIndex((w) => w.api10 === current);
   for (let k = 1; k <= queue.length; k++) {
     const w = queue[(start + k + queue.length) % queue.length];
-    if (w && w.api10 !== current && wellStatus(w) !== "signed") return w.api10;
+    if (
+      w &&
+      w.api10 !== current &&
+      wellStatus(w) !== "signed" &&
+      !unforecast(w)
+    )
+      return w.api10;
   }
   return null;
 }
@@ -107,9 +124,11 @@ export function cleanUnsigned(queue: QueueWell[]): QueueWell[] {
 // ---- monthly source -------------------------------------------------------
 // Hundreds of small-interest wells: the order is VALUE, not flags — the
 // largest net oil rate first (the top 100 carry most of a deal). Signed
-// wells drop below the open ones, excluded wells to the very bottom.
+// wells drop below the open ones, then excluded wells, then the wells
+// with no forecast at all (too young to fit — settable by hand).
 
 export function monthlyRank(w: QueueWell): number {
+  if (unforecast(w)) return 3;
   if (w.excluded) return 2;
   return wellStatus(w) === "signed" ? 1 : 0;
 }
@@ -123,7 +142,8 @@ export function orderMonthlyQueue(wells: QueueWell[]): QueueWell[] {
   );
 }
 
-/** Unsigned, not excluded, no review flag at all — the bulk-accept set. */
+/** Unsigned, not excluded, no review flag at all — the bulk-accept set
+ *  (a well with a not-forecast stream carries that flag, so it is out). */
 export function cleanMonthly(queue: QueueWell[]): QueueWell[] {
   return queue.filter(
     (w) => monthlyRank(w) === 0 && wellFlags(w).length === 0,
@@ -135,7 +155,8 @@ export type MonthlyFilter =
   | "top100"
   | "oilFlagged"
   | "flagged"
-  | "open";
+  | "open"
+  | "unforecast";
 
 /** ``queue`` must already be in monthly order. top100 = by net oil rate
  *  among wells still in the drop. */
@@ -150,9 +171,10 @@ export function filterMonthly(
   if (filter === "oilFlagged")
     return queue.filter((w) => (w.byStream.oil?.review_flags.length ?? 0) > 0);
   if (filter === "open") return queue.filter((w) => monthlyRank(w) === 0);
+  if (filter === "unforecast") return queue.filter(unforecast);
   const top = new Set(
     [...queue]
-      .filter((w) => !w.excluded)
+      .filter((w) => !w.excluded && !unforecast(w))
       .sort((a, b) => (b.net ?? 0) - (a.net ?? 0))
       .slice(0, 100)
       .map((w) => w.api10),

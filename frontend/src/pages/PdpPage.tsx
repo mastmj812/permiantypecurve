@@ -72,6 +72,7 @@ import {
   orderMonthlyQueue,
   orderQueue,
   stepQueue,
+  unforecast,
   wellFlags,
   wellStatus,
   type MonthlyFilter,
@@ -189,9 +190,13 @@ export function PdpPage() {
     () => (monthly ? filterMonthly(all, filter) : all),
     [all, monthly, filter],
   );
-  const inDrop = all.filter((w) => !w.excluded);
+  // Wells with no forecast on any stream (too young to fit) are listed so
+  // they can be set by hand, but they are not in the drop.
+  const forecastWells = all.filter((w) => !unforecast(w));
+  const nUnforecast = all.length - forecastWells.length;
+  const inDrop = forecastWells.filter((w) => !w.excluded);
   const signed = inDrop.filter((w) => wellStatus(w) === "signed").length;
-  const nExcluded = all.length - inDrop.length;
+  const nExcluded = forecastWells.length - inDrop.length;
   const clean = useMemo(
     () => (monthly ? cleanMonthly(queue) : cleanUnsigned(queue)),
     [queue, monthly],
@@ -209,7 +214,7 @@ export function PdpPage() {
       water: { cum: 0, rem: 0 },
     };
     for (const r of rows) {
-      if (r.excluded) continue;
+      if (r.excluded || r.method === "none") continue;
       t[r.stream].cum += r.cum_to_date;
       t[r.stream].rem += r.remaining;
     }
@@ -290,13 +295,14 @@ export function PdpPage() {
 
   const accept = useCallback(() => {
     if (!dealId || !current || busy) return;
+    if (currentWell && unforecast(currentWell)) return; // nothing to lock
     const next = nextUnsigned(queue, current);
     void run("accepting", async () => {
       await lock(dealId, [current]);
       select(next);
       return next ? null : "every well is signed off";
     });
-  }, [dealId, current, busy, queue, run, select, lock]);
+  }, [dealId, current, busy, queue, run, select, lock, currentWell]);
 
   const unlockWell = () =>
     dealId &&
@@ -528,6 +534,7 @@ export function PdpPage() {
                 <span>
                   {signed} of {inDrop.length} wells signed off
                   {nExcluded > 0 ? ` · ${nExcluded} excluded` : ""}
+                  {nUnforecast > 0 ? ` · ${nUnforecast} not forecast` : ""}
                 </span>
               </div>
               {monthly && (
@@ -541,6 +548,9 @@ export function PdpPage() {
                   <option value="oilFlagged">Oil flagged</option>
                   <option value="flagged">Any stream flagged</option>
                   <option value="open">Not signed off</option>
+                  <option value="unforecast">
+                    Not forecast ({nUnforecast})
+                  </option>
                 </select>
               )}
               <button
@@ -581,16 +591,24 @@ export function PdpPage() {
                     key={w.api10}
                     className={[
                       w.api10 === current ? "row-selected" : "",
-                      st === "signed" || w.excluded ? "row-signed" : "",
+                      st === "signed" || w.excluded || unforecast(w)
+                        ? "row-signed"
+                        : "",
                     ].join(" ")}
                     onClick={() => select(w.api10)}
                     style={{ cursor: "pointer" }}
                   >
                     <td
                       className="pdp-status"
-                      title={w.excluded ? "excluded from the drop" : st}
+                      title={
+                        unforecast(w)
+                          ? "no forecast — set manual parameters to put it in the drop"
+                          : w.excluded
+                            ? "excluded from the drop"
+                            : st
+                      }
                     >
-                      {w.excluded ? "✕" : STATUS_MARK[st]}
+                      {unforecast(w) ? "∅" : w.excluded ? "✕" : STATUS_MARK[st]}
                     </td>
                     <td
                       title={w.api10}
@@ -716,6 +734,7 @@ function WellReview({
   const [ref, width] = useElementWidth<HTMLDivElement>();
   const streams = STREAMS.filter((s) => well.byStream[s]);
   const status = wellStatus(well);
+  const noForecast = unforecast(well);
   const first = streams
     .map((s) => well.byStream[s])
     .find((r): r is PdpRow => r !== undefined);
@@ -791,6 +810,9 @@ function WellReview({
           {well.excluded && (
             <span className="badge badge-warn">excluded from the drop</span>
           )}{" "}
+          {noForecast && (
+            <span className="badge badge-warn">not forecast</span>
+          )}{" "}
           {status === "signed" && (
             <span className="badge badge-ok">signed off</span>
           )}
@@ -825,7 +847,7 @@ function WellReview({
               Unlock well
             </button>
           )}
-          {monthly && (
+          {monthly && !noForecast && (
             <button
               type="button"
               className="tb-btn"
@@ -839,7 +861,7 @@ function WellReview({
           <button
             type="button"
             className="tb-btn-primary"
-            disabled={busy || status === "signed"}
+            disabled={busy || status === "signed" || noForecast}
             onClick={onAccept}
             title="lock oil, gas and water as they stand and go to the next unsigned well (A)"
           >
@@ -856,9 +878,11 @@ function WellReview({
             <strong>{(first.net_oil_rate ?? 0).toFixed(2)}</strong> bbl/d ·
             public monthly data through {first.data_through.slice(0, 7)} ·
             calendar-day rates (downtime is in the level)
-            {first.well_status && first.well_status !== "producing"
-              ? ` · ${first.well_status.replace("_", "-")}: zero forecast`
-              : ""}
+            {first.well_status === "skipped"
+              ? ` · not forecast: ${first.skip_reason ?? "no reason recorded"}`
+              : first.well_status && first.well_status !== "producing"
+                ? ` · ${first.well_status.replace("_", "-")}: zero forecast`
+                : ""}
           </span>
         </div>
       )}

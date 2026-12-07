@@ -126,6 +126,14 @@ export function PdpHelp({ onClose }: { onClose: () => void }) {
               carry no anchor ratio.
             </li>
             <li>
+              Wells the method cannot fit (under 12 producing months, or still
+              at their peak) sit at the bottom of the queue marked ∅ — filter{" "}
+              <b>Not forecast</b>. They are not in the drop until you set{" "}
+              <b>Manual…</b> parameters on a stream;{" "}
+              <i>start from the last 6 months</i> fills qi and the anchor, Di is
+              yours. Reverting the last manual stream takes the well out again.
+            </li>
+            <li>
               <b>Exclude from drop</b> keeps a well out of the v2 package (Blue
               Ox then does not value it). Manual parameters, locks and
               exclusions survive a re-run.

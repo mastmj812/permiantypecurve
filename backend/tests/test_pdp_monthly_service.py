@@ -256,3 +256,93 @@ def test_chart_draws_a_machine_fit_from_the_trailing_window_and_a_manual_from_it
     assert fit["fit"][0]["d"] == "2021-01-01" and len(fit["fit"]) == 60
     assert manual["model"][0]["d"] == "2024-01-01" and manual["fit"] == []
     assert manual["model"][0]["q"] == pytest.approx(50.0, rel=0.02)
+
+
+# --- wells and streams with no forecast: settable by hand ----------------------
+
+
+def _rows_session(rows: list[Any], names: list[Any], cums: list[Any]) -> MagicMock:
+    s = MagicMock()
+    answers = iter([("scalars", rows), ("all", names), ("all", cums)])
+
+    def _execute(_stmt: Any) -> MagicMock:
+        kind, value = next(answers)
+        r = MagicMock()
+        getattr(r, kind).return_value = value
+        return r
+
+    s.execute.side_effect = _execute
+    return s
+
+
+def _skipped(api10: str, reason: str, nri: float = 0.02) -> SimpleNamespace:
+    return SimpleNamespace(
+        api10=api10,
+        status="skipped",
+        skip_reason=reason,
+        data_through=None,
+        first_prod=None,
+        streams={},
+        remaining={},
+        flags=[],
+        nri=nri,
+        wi=0.0,
+        excluded=False,
+    )
+
+
+def test_young_wells_and_missing_streams_get_settable_placeholder_rows() -> None:
+    young, duc = _skipped("3001512345", method.SKIP_SHORT), _skipped("3001599999", monthly.SKIP_DUC)
+    full = _monthly_row("3001500001")  # oil + gas forecast, water produced but not forecast
+    full.remaining, full.flags, full.nri, full.wi = {"oil": 1.0, "gas": 1.0}, [], 0.01, 0.0
+    names = [(a, f"W{a[-1]}", "Op", "BS2_S") for a in ("3001512345", "3001500001")]
+    cums = [("3001512345", 5e4, 9e4, 0.0), ("3001500001", 3e5, 9e5, 6e5)]
+    frames = {"3001512345": _well(8), "3001500001": _well(60)}
+    with patch.object(monthly, "_monthly_frames", return_value=frames):
+        out = monthly.stream_rows(_rows_session([young, duc, full], names, cums), _DEAL)  # type: ignore[arg-type]
+    by = {(r["api10"], r["stream"]): r for r in out}
+    # the DUC is not on the screen; the young well shows oil + gas (it has no water volume)
+    assert {k for k in by if k[0] == "3001512345"} == {("3001512345", "oil"), ("3001512345", "gas")}
+    assert not any(k[0] == "3001599999" for k in by)
+    y = by[("3001512345", "oil")]
+    assert (y["method"], y["review_flags"], y["well_status"]) == (
+        "none",
+        ["not_forecast"],
+        "skipped",
+    )
+    assert y["skip_reason"] == method.SKIP_SHORT and y["data_through"] == "2021-08-01"
+    assert y["trailing_rate"] > 0 and y["net_oil_rate"] == pytest.approx(y["trailing_rate"] * 0.02)
+    assert (y["remaining"], y["locked"], y["eur"]) == (0.0, False, 5e4)
+    # a forecast well keeps its rows and gains a placeholder for the stream it lacks
+    assert by[("3001500001", "oil")]["method"] == "monthly_fit"
+    assert by[("3001500001", "water")]["method"] == "none"
+    # Texas water is a vendor allocation: never offered
+    assert monthly.manual_eligible(young) and not monthly.manual_eligible(duc)  # type: ignore[arg-type]
+
+
+def test_a_placeholder_chart_is_the_reported_points_alone() -> None:
+    row = _skipped("3001512345", method.SKIP_SHORT)
+    with (
+        patch.object(monthly, "_row", return_value=row),
+        patch.object(monthly, "_monthly_frames", return_value={"3001512345": _well(8)}),
+    ):
+        got = monthly.stream_series(MagicMock(), _DEAL, "3001512345", "oil", 5.0)  # type: ignore[arg-type]
+    assert (got["method"], got["model"], got["fit"]) == ("none", [], [])
+    assert len(got["actual"]) == 8 and got["data_through"] == "2021-08-01"
+
+
+def test_reverting_the_last_manual_stream_returns_the_well_to_its_skip() -> None:
+    frame = _well(8)
+    manual = method.manual_stream(
+        "oil", qi=400.0, di=1.2, b=1.0, df=0.08, anchor_month=date(2021, 8, 1)
+    )
+    hdr = ("3001512345", "ACTIVE", "delaware", "delaware", "BS2_S")
+    row = _skipped("3001512345", method.SKIP_SHORT)
+    monthly._apply(
+        row, monthly._forecast_one("3001512345", hdr, frame, date(2021, 8, 1), {"oil": manual})
+    )  # type: ignore[arg-type]
+    assert row.status == "producing" and set(row.streams) == {"oil"} and row.remaining["oil"] > 0
+    assert "manual_only" in row.flags and row.data_through == date(2021, 8, 1)
+    monthly._apply(row, monthly._forecast_one("3001512345", hdr, frame, date(2021, 8, 1), {}))  # type: ignore[arg-type]
+    assert (row.status, row.skip_reason, row.streams) == ("skipped", method.SKIP_SHORT, {})
+    assert row.data_through is None and monthly.manual_eligible(row)  # type: ignore[arg-type]

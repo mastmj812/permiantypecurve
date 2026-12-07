@@ -112,6 +112,7 @@ def _apply(row: PdpMonthlyForecast, result: method.WellForecast | method.Skipped
         row.status = STATUS_SKIPPED
         row.skip_reason = result.reason
         row.streams, row.remaining, row.flags = {}, {}, []
+        row.data_through = row.first_prod = None
         return
     n = method.forecast_month_count(result.data_through, result.first_prod)
     row.status = result.status
@@ -359,23 +360,58 @@ def _forward_decline(sf: method.StreamForecast, data_through: date) -> float | N
     return float(1 - v[12] / v[0]) if v[0] > 0 else None
 
 
+# Skips the engineer may answer with their own parameters: the well
+# produces, the method just has no decline to scale (too young, or still
+# at its peak). Permits, DUCs, plugged and out-of-basin wells stay out.
+MANUAL_SKIPS = (method.SKIP_SHORT, method.SKIP_NO_DECLINE)
+METHOD_NONE = "none"  # a stream with production and no forecast yet
+
+
+def manual_eligible(row: PdpMonthlyForecast) -> bool:
+    return row.status == STATUS_SKIPPED and row.skip_reason in MANUAL_SKIPS
+
+
 def _row(session: Session, deal: Deal, api10: str) -> PdpMonthlyForecast:
+    """The well's row if it is on the review screen: a forecast well, or a
+    skipped one the engineer may set by hand."""
     row = session.get(PdpMonthlyForecast, (deal.id, api10))
-    if row is None or row.status == STATUS_SKIPPED or row.data_through is None:
+    if row is None or not (
+        manual_eligible(row) or (row.status != STATUS_SKIPPED and row.data_through is not None)
+    ):
         raise PdpMonthlyError(f"no monthly PDP forecast for {api10}")
     return row
 
 
+def _frame_facts(frame: pd.DataFrame | None) -> tuple[date | None, dict[str, float]]:
+    """(last reported month, trailing-6-month calendar-day rate per stream)."""
+    if frame is None or frame.empty:
+        return None, {}
+    f = frame.sort_values("prod_date")
+    last = pd.Timestamp(f["prod_date"].iloc[-1])
+    tail = f.tail(method.TRAIL_MONTHS)
+    days = float(sum(pd.Timestamp(d).days_in_month for d in tail["prod_date"]))
+    rates = {
+        s: float(tail[col].sum()) / days if days > 0 else 0.0
+        for s, col in method.VOLUME_COL.items()
+    }
+    return date(last.year, last.month, 1), rates
+
+
 def stream_rows(session: Session, deal: Deal) -> list[dict[str, Any]]:
-    """One dict per (forecast well, stream) in the PDP tab's row shape.
-    Rates are CALENDAR-DAY (uptime is in the level, factor 1.0); ``qi``
-    is the level actually used: the fitted qi times the anchor ratio."""
+    """One dict per (well, stream) in the PDP tab's row shape. Rates are
+    CALENDAR-DAY (uptime is in the level, factor 1.0); ``qi`` is the
+    level actually used: the fitted qi times the anchor ratio.
+
+    Besides the forecast streams, a stream that PRODUCES and has no
+    forecast gets a placeholder row (method ``none``) so the engineer can
+    set it by hand: every allowed stream of a well skipped as too young
+    or still at its peak, and a missing stream of a forecast well."""
     rows = [
         r
         for r in session.execute(
             select(PdpMonthlyForecast).where(PdpMonthlyForecast.deal_id == deal.id)
         ).scalars()
-        if r.status != STATUS_SKIPPED and r.data_through is not None
+        if manual_eligible(r) or (r.status != STATUS_SKIPPED and r.data_through is not None)
     ]
     api10s = [r.api10 for r in rows]
     names = {
@@ -399,14 +435,78 @@ def stream_rows(session: Session, deal: Deal) -> list[dict[str, Any]]:
             .group_by(ProductionMonthly.api10)
         ).all()
     }
+
+    def open_streams(r: PdpMonthlyForecast) -> list[str]:
+        have = set((r.streams or {}) if r.status != STATUS_SKIPPED else ())
+        cum = cums.get(r.api10) or {}
+        return [
+            s for s in allowed_streams(r.api10) if s not in have and float(cum.get(s) or 0.0) > 0
+        ]
+
+    todo = {r.api10: open_streams(r) for r in rows}
+    facts = {
+        a: _frame_facts(f)
+        for a, f in _monthly_frames(session, [a for a, ss in todo.items() if ss]).items()
+    }
     out: list[dict[str, Any]] = []
     for r in rows:
         hdr = names.get(r.api10)
-        oil_rate = _stream(r, "oil").get("trailing_rate") or 0.0
-        dt = r.data_through
-        assert dt is not None
+        last, rates = facts.get(r.api10, (None, {}))
+        skipped = r.status == STATUS_SKIPPED
+        dt = last if skipped else r.data_through
+        if dt is None:
+            continue
+        oil_rate = (
+            rates.get("oil", 0.0) if skipped else _stream(r, "oil").get("trailing_rate") or 0.0
+        )
+        common = {
+            "source": "monthly",
+            "api10": r.api10,
+            "well_name": hdr[1] if hdr else None,
+            "operator": hdr[2] if hdr else None,
+            "formation_blueox": hdr[3] if hdr else None,
+            "data_through": dt.isoformat(),
+            "well_status": r.status,
+            "skip_reason": r.skip_reason,
+            "well_flags": [f for f in (r.flags or []) if ":" not in f],
+            "nri": r.nri,
+            "wi": r.wi,
+            "net_oil_rate": oil_rate * (r.nri or 0.0),
+            "excluded": bool(r.excluded),
+        }
+        for s in todo[r.api10]:
+            cum = float((cums.get(r.api10) or {}).get(s) or 0.0)
+            out.append(
+                {
+                    **common,
+                    "stream": s,
+                    "method": METHOD_NONE,
+                    "qi": 0.0,
+                    "Di": 0.0,
+                    "b": 1.0,
+                    "Df": 0.0,
+                    "anchor_date": dt.isoformat(),
+                    "fit_start_date": None,
+                    "uptime_factor": 1.0,
+                    "uptime_basis": {"factor": 1.0, "event_days": 0, "routine_down_days": 0},
+                    "fit_r2_log": None,
+                    "n_points": 0,
+                    "tail_ratio": None,
+                    "cum_to_date": cum,
+                    "remaining": 0.0,
+                    "eur": cum,
+                    "review_flags": ["not_forecast"],
+                    "breaks": [],
+                    "diagnostics": {},
+                    "manual_override": False,
+                    "locked": False,
+                    "fitted_qi": None,
+                    "anchor_ratio": None,
+                    "trailing_rate": rates.get(s),
+                }
+            )
         for s in method.STREAMS:
-            raw = (r.streams or {}).get(s)
+            raw = (r.streams or {}).get(s) if not skipped else None
             if raw is None:
                 continue
             sf = method.StreamForecast.from_json(raw)
@@ -456,6 +556,7 @@ def stream_rows(session: Session, deal: Deal) -> list[dict[str, Any]]:
                     else None,
                     "trailing_rate": sf.trailing_rate,
                     "well_status": r.status,
+                    "skip_reason": None,
                     "well_flags": [f for f in (r.flags or []) if ":" not in f],
                     "nri": r.nri,
                     "wi": r.wi,
@@ -475,13 +576,19 @@ def stream_series(
     on a machine fit — the unscaled from-peak fit over the history and
     the trailing window it was scaled to."""
     row = _row(session, deal, api10)
-    raw = (row.streams or {}).get(stream)
-    if raw is None:
+    raw = (row.streams or {}).get(stream) if row.status != STATUS_SKIPPED else None
+    if raw is None and stream not in allowed_streams(api10):
         raise PdpMonthlyError(f"no {stream} forecast for {api10}")
-    sf = method.StreamForecast.from_json(raw)
-    dt = row.data_through
-    assert dt is not None
+    # no forecast yet (a placeholder stream): the reported points alone
+    sf = (
+        method.StreamForecast.from_json(raw)
+        if raw is not None
+        else method.StreamForecast(stream=stream, method=method.METHOD_ZERO)
+    )
     frame = _monthly_frames(session, [api10]).get(api10)
+    dt = row.data_through if row.status != STATUS_SKIPPED else _frame_facts(frame)[0]
+    if dt is None:
+        raise PdpMonthlyError(f"no monthly production for {api10}")
     actual: list[dict[str, Any]] = []
     months: list[date] = []
     if frame is not None and not frame.empty:
@@ -520,7 +627,7 @@ def stream_series(
         "api10": api10,
         "stream": stream,
         "basis": "calday",
-        "method": METHOD_LABEL.get(sf.method, sf.method),
+        "method": METHOD_LABEL.get(sf.method, sf.method) if raw is not None else METHOD_NONE,
         "anchor_date": anchor.isoformat(),
         "fit_start_date": None,
         "data_through": dt.isoformat(),
@@ -551,14 +658,12 @@ def _rebuild(
     row: PdpMonthlyForecast,
     keep: Mapping[str, method.StreamForecast],
 ) -> None:
-    """Re-run one well with ``keep`` and write the outcome. Refuses to
-    turn a forecast well into a skip (the edit is rolled back)."""
+    """Re-run one well with ``keep`` and write the outcome. A well that
+    only stood on the engineer's parameters goes back to its skip when
+    the last of them is reverted — that is the method's answer for it."""
     hdr = _headers(session, [row.api10]).get(row.api10)
     frame = _monthly_frames(session, [row.api10]).get(row.api10)
-    result = _forecast_one(row.api10, hdr, frame, _as_of(session, deal), keep)
-    if isinstance(result, method.Skipped):
-        raise PdpMonthlyError(f"{row.api10}: {result.reason}")
-    _apply(row, result)
+    _apply(row, _forecast_one(row.api10, hdr, frame, _as_of(session, deal), keep))
     session.commit()
 
 
@@ -601,6 +706,8 @@ def set_manual(
 def revert_to_auto(session: Session, deal: Deal, api10: str, stream: str) -> None:
     """Drop the engineer's parameters (and lock) on one stream and refit it."""
     row = _row(session, deal, api10)
+    if row.status == STATUS_SKIPPED:
+        raise PdpMonthlyError(f"{api10}: nothing to revert")
     keep = _kept(row)
     keep.pop(stream, None)
     _rebuild(session, deal, row, keep)

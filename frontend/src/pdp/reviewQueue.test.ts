@@ -10,6 +10,7 @@ import {
   orderMonthlyQueue,
   orderQueue,
   stepQueue,
+  unforecast,
   wellStatus,
 } from "./reviewQueue";
 
@@ -147,6 +148,37 @@ describe("monthly queue", () => {
     expect(filterMonthly(q(), "open").map((w) => w.api10)).toEqual(["2", "5", "1"]);
     expect(filterMonthly(q(), "top100")).toHaveLength(4); // excluded is out
     expect(filterMonthly(q(), "all")).toHaveLength(5);
+  });
+});
+
+describe("wells with no forecast (monthly)", () => {
+  const q = () =>
+    orderMonthlyQueue(
+      groupWells([
+        row("1", "young", "oil", { method: "none", net_oil_rate: 30, review_flags: ["not_forecast"] }),
+        row("1", "young", "gas", { method: "none", review_flags: ["not_forecast"] }),
+        row("2", "normal", "oil", { net_oil_rate: 2 }),
+        row("3", "one manual", "oil", { method: "manual", net_oil_rate: 5, locked: true }),
+        row("3", "one manual", "gas", { method: "none", review_flags: ["not_forecast"] }),
+      ]),
+    );
+
+  it("ranks them last and keeps them out of sign-off", () => {
+    expect(q().map((w) => w.api10)).toEqual(["2", "3", "1"]);
+    const [normal, oneManual, young] = q();
+    expect(unforecast(young!)).toBe(true);
+    expect(unforecast(oneManual!)).toBe(false);
+    // a placeholder stream does not hold a well back from "signed"
+    expect(wellStatus(oneManual!)).toBe("signed");
+    expect(wellStatus(young!)).toBe("open");
+    expect(nextUnsigned(q(), null)).toBe(normal!.api10);
+    expect(nextUnsigned(q(), "2")).toBeNull();
+  });
+
+  it("has its own filter and stays out of the bulk accept and the top 100", () => {
+    expect(filterMonthly(q(), "unforecast").map((w) => w.api10)).toEqual(["1"]);
+    expect(filterMonthly(q(), "top100").map((w) => w.api10)).toEqual(["2", "3"]);
+    expect(cleanMonthly(q()).map((w) => w.api10)).toEqual(["2"]);
   });
 });
 
