@@ -538,7 +538,8 @@ export function PdpPage() {
                 >
                   <option value="all">All {all.length}</option>
                   <option value="top100">Top 100 by net oil</option>
-                  <option value="flagged">Flagged</option>
+                  <option value="oilFlagged">Oil flagged</option>
+                  <option value="flagged">Any stream flagged</option>
                   <option value="open">Not signed off</option>
                 </select>
               )}

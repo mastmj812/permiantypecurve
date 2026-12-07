@@ -471,8 +471,9 @@ def stream_series(
 ) -> dict[str, Any]:
     """Chart payload in the daily shape, on months: each reported month's
     calendar-day rate, the forecast model from its anchor to data_through
-    + ``years_ahead``, and — on a machine fit — the unscaled from-peak
-    fit and the trailing window it was scaled to."""
+    + ``years_ahead`` (a machine fit: from the trailing window on), and —
+    on a machine fit — the unscaled from-peak fit over the history and
+    the trailing window it was scaled to."""
     row = _row(session, deal, api10)
     raw = (row.streams or {}).get(stream)
     if raw is None:
@@ -502,7 +503,14 @@ def stream_series(
             for i, v in enumerate(vols)
         ]
 
-    model = line(method.applied_volumes(sf, k0, n), k0) if sf.forecasts else []
+    # A machine fit's level is only meaningful from the trailing window on:
+    # over the earlier history the unscaled fit (below) is the curve to read,
+    # and the scaled one would sit off the data by the anchor ratio. A manual
+    # curve is drawn from its own anchor.
+    m0 = k0
+    if sf.method == method.METHOD_ANCHORED:
+        m0 = max(k0, dt_idx - method.TRAIL_MONTHS + 1)
+    model = line(method.applied_volumes(sf, m0, n - (m0 - k0)), m0) if sf.forecasts else []
     fit: list[dict[str, Any]] = []
     if sf.method == method.METHOD_ANCHORED and sf.forecasts and sf.anchor_ratio:
         hist_n = max(1, dt_idx - k0 + 1)

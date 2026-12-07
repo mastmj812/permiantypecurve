@@ -115,7 +115,8 @@ export function PdpHelp({ onClose }: { onClose: () => void }) {
             </li>
             <li>
               The queue is ordered by <b>net oil rate</b> (largest first); the
-              filter narrows it to the top 100 or the flagged wells.
+              filter narrows it to the top 100, the oil-flagged wells, or wells
+              with a flag on any stream.
             </li>
             <li>
               There is no fit window here. To override a stream open{" "}
