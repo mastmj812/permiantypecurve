@@ -130,8 +130,10 @@ export function PdpHelp({ onClose }: { onClose: () => void }) {
               at their peak) sit at the bottom of the queue marked ∅ — filter{" "}
               <b>Not forecast</b>. They are not in the drop until you set{" "}
               <b>Manual…</b> parameters on a stream;{" "}
-              <i>start from the last 6 months</i> fills qi and the anchor, Di is
-              yours. Reverting the last manual stream takes the well out again.
+              <i>suggest from offsets</i> fills the form with the median Di of
+              same-bench offsets on the stream's own peak, scaled to the last 6
+              months; <i>start from the last 6 months</i> fills qi and the
+              anchor only. Reverting the last manual stream takes the well out again.
             </li>
             <li>
               <b>Exclude from drop</b> keeps a well out of the v2 package (Blue

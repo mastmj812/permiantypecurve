@@ -53,11 +53,13 @@ import {
   putWellUptime,
   runPdpForecast,
   runPdpMonthlyForecast,
+  suggestPdpMonthly,
   syncPdp,
   type PdpPatch,
   type PdpRow,
   type PdpSeries,
   type PdpStream,
+  type PdpSuggestion,
   type VdrSource,
 } from "../api/pdp";
 import { PdpExportPanel } from "../components/PdpExportPanel";
@@ -311,6 +313,19 @@ export function PdpPage() {
       await lock(dealId, [current], false);
       return null;
     });
+
+  // Monthly source: manual parameters borrowed from same-bench offsets
+  // for a stream with no forecast. Fills the stream's form; stores nothing.
+  const suggest = async (stream: PdpStream): Promise<PdpSuggestion | null> => {
+    if (!dealId || !current) return null;
+    setError(null);
+    try {
+      return await suggestPdpMonthly(dealId, current, stream);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      return null;
+    }
+  };
 
   // Monthly source: keep a well out of the v2 package (or put it back).
   const setExcluded = (api10: string, excluded: boolean) =>
@@ -656,6 +671,7 @@ export function PdpPage() {
               busy={!!busy}
               monthly={monthly}
               onExclude={setExcluded}
+              onSuggest={suggest}
               position={
                 queue.findIndex((w) => w.api10 === currentWell.api10) + 1
               }
@@ -712,6 +728,7 @@ interface ReviewProps {
   onUptime: (api10: string, v: number | null) => void;
   monthly: boolean;
   onExclude: (api10: string, excluded: boolean) => void;
+  onSuggest: (stream: PdpStream) => Promise<PdpSuggestion | null>;
 }
 
 function WellReview({
@@ -727,6 +744,7 @@ function WellReview({
   onUptime,
   monthly,
   onExclude,
+  onSuggest,
 }: ReviewProps) {
   const [series, setSeries] = useState<Partial<Record<PdpStream, PdpSeries>>>(
     {},
@@ -932,6 +950,7 @@ function WellReview({
             chartWidth={Math.min(width - 4, 1100)}
             onPatch={onPatch}
             monthly={monthly}
+            onSuggest={monthly ? onSuggest : undefined}
           />
         ) : null;
       })}

@@ -364,6 +364,7 @@ def _forward_decline(sf: method.StreamForecast, data_through: date) -> float | N
 # produces, the method just has no decline to scale (too young, or still
 # at its peak). Permits, DUCs, plugged and out-of-basin wells stay out.
 MANUAL_SKIPS = (method.SKIP_SHORT, method.SKIP_NO_DECLINE)
+DI_LO, DI_HI = 0.5, 4.0  # the fit's nominal Di bounds, oil and gas (water: 12.0)
 METHOD_NONE = "none"  # a stream with production and no forecast yet
 
 
@@ -546,6 +547,7 @@ def stream_rows(session: Session, deal: Deal) -> list[dict[str, Any]]:
                         else None,
                         "at_bound": None,
                         "previous": sf.previous,
+                        "donors": sf.basis,
                     },
                     "manual_override": sf.method == method.METHOD_MANUAL,
                     "locked": sf.locked,
@@ -677,6 +679,7 @@ def set_manual(
     di: float,
     b: float,
     anchor_date: date,
+    basis: dict[str, Any] | None = None,
 ) -> None:
     """Engineer-set parameters for one stream (method ``manual``): ``qi``
     is the calendar-day rate at the anchor month, no anchor ratio. The
@@ -698,7 +701,14 @@ def set_manual(
         hdr[3] if hdr else None, ForecastConfig()
     )
     keep[stream] = method.manual_stream(
-        stream, qi=qi, di=di, b=b, df=float(df), anchor_month=anchor_date, previous=previous
+        stream,
+        qi=qi,
+        di=di,
+        b=b,
+        df=float(df),
+        anchor_month=anchor_date,
+        previous=previous,
+        basis=basis,
     )
     _rebuild(session, deal, row, keep)
 
@@ -763,3 +773,66 @@ def set_excluded(session: Session, deal: Deal, api10s: list[str], excluded: bool
             changed += 1
     session.commit()
     return {"wells": len(api10s), "changed": changed, "excluded": excluded}
+
+
+def suggest_manual(session: Session, deal: Deal, api10: str, stream: str) -> dict[str, Any]:
+    """Manual parameters for a stream the method cannot fit, borrowed
+    from same-bench offsets — a SUGGESTION: nothing is stored until the
+    engineer applies it.
+
+    The donor pool is the daily method's (``app.pdp.service.cohort_donors``:
+    same bench, 5 mi then 10 mi, first production >= 2016, >= 24 months,
+    WCXY pooled with WCA_1; donors with no forecast are fitted and stored
+    in the global ``forecasts`` table). Di = the donors' median from-peak
+    Di, b = the bench prior; the curve sits on the stream's own peak and
+    is scaled to the trailing six months
+    (:func:`app.forecasting.pdp_monthly.suggest_from_cohort`)."""
+    from boxfit.b_prior import lookup_b_prior
+
+    from app.pdp.service import DONOR_RADII_MI, MIN_DONORS, cohort_donors
+
+    _row(session, deal, api10)
+    if stream not in allowed_streams(api10):
+        raise PdpMonthlyError(f"{api10}: {stream} is vendor-allocated here and is not forecast")
+    hdr = _headers(session, [api10]).get(api10)
+    frame = _monthly_frames(session, [api10]).get(api10)
+    if hdr is None or frame is None or frame.empty:
+        raise PdpMonthlyError(f"{api10}: no monthly production")
+    subbasin, bench = hdr[3], hdr[4]
+    donors = cohort_donors(session, api10, stream, bench)
+    session.commit()  # donor fits made on the way are kept
+    if donors is None:
+        raise PdpMonthlyError(
+            f"{api10}/{stream}: fewer than {MIN_DONORS} same-bench ({bench or 'unmapped'}) donors "
+            f"within {DONOR_RADII_MI[-1]:.0f} mi — set Di by hand"
+        )
+    prior = lookup_b_prior(subbasin, bench, stream)
+    df = float(df_terminal_for_subbasin(subbasin, ForecastConfig()))
+    di_hi = method.WATER_DI_HI if stream == "water" else DI_HI
+    got = method.suggest_from_cohort(
+        stream, frame, cohort_di=float(donors["di_median"]), b=float(prior.b), df=df
+    )
+    if got is None:
+        raise PdpMonthlyError(f"{api10}/{stream}: no peak or no recent volume to scale to")
+    basis = {
+        "kind": "cohort_di",
+        **{k: v for k, v in donors.items() if k not in ("api10s", "autofit_api10s")},
+        "b_source": prior.source,
+        "b_key": prior.key,
+        # Donors pinned at a fit bound are kept (the daily rule); when the
+        # MEDIAN itself is the bound the number is the bound, not the bench.
+        "di_at_bound": not DI_LO + 1e-3 < float(donors["di_median"]) < di_hi - 1e-3,
+        "peak_month": got.anchor_month.isoformat(),
+        "months_past_peak": got.months_past_peak,
+        "window_months": got.window_months,
+    }
+    return {
+        "api10": api10,
+        "stream": stream,
+        "qi": got.qi,
+        "Di": got.di,
+        "b": got.b,
+        "anchor_date": got.anchor_month.isoformat(),
+        "effective_decline": effective_decline(got.di, got.b),
+        "basis": basis,
+    }

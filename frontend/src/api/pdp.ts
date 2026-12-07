@@ -61,6 +61,13 @@ export interface PdpBreak {
 }
 
 export interface PdpDonors {
+  // monthly source: the cohort lent Di to engineer-set parameters
+  kind?: "cohort_di";
+  peak_month?: string;
+  months_past_peak?: number;
+  window_months?: number;
+  // the donors' median Di IS the fit bound (0.5 or 4.0; water 12.0)
+  di_at_bound?: boolean;
   di_median: number;
   di_p25: number;
   di_p75: number;
@@ -104,7 +111,7 @@ export interface PdpRow {
     anchor_effective_decline?: number;
     forward_effective_decline?: number;
     at_bound?: string | null;
-    donors?: PdpDonors;
+    donors?: PdpDonors | null;
     previous?: {
       method: string;
       params?: Record<string, number>;
@@ -247,7 +254,14 @@ export async function fetchPdpSeries(
 export interface PdpPatch {
   fit_start_date?: string;
   clear_fit_start?: boolean;
-  params?: { qi: number; Di: number; b: number; anchor_date: string };
+  params?: {
+    qi: number;
+    Di: number;
+    b: number;
+    anchor_date: string;
+    // monthly source: the offset cohort a suggestion came from
+    basis?: PdpDonors;
+  };
   locked?: boolean;
 }
 
@@ -509,6 +523,35 @@ export async function runPdpMonthlyForecast(dealId: string): Promise<{
   return jsonOrThrow(
     await apiFetch(`${monthlyBase(dealId)}/run`, { method: "POST" }),
     "run monthly PDP forecast",
+  );
+}
+
+// Manual parameters borrowed from same-bench offsets for a stream the
+// monthly method cannot fit: the donors' median from-peak Di and the
+// bench-prior b, on the stream's own peak month, scaled to the trailing
+// 6 months. A suggestion — nothing is stored until it is applied.
+export interface PdpSuggestion {
+  api10: string;
+  stream: PdpStream;
+  qi: number;
+  Di: number;
+  b: number;
+  anchor_date: string;
+  effective_decline: number | null;
+  basis: PdpDonors;
+}
+
+export async function suggestPdpMonthly(
+  dealId: string,
+  api10: string,
+  stream: PdpStream,
+): Promise<PdpSuggestion> {
+  return jsonOrThrow(
+    await apiFetch(
+      `${monthlyBase(dealId)}/forecasts/${api10}/${stream}/suggest`,
+      { method: "POST" },
+    ),
+    `suggest ${api10}/${stream}`,
   );
 }
 

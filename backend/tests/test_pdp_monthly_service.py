@@ -346,3 +346,44 @@ def test_reverting_the_last_manual_stream_returns_the_well_to_its_skip() -> None
     monthly._apply(row, monthly._forecast_one("3001512345", hdr, frame, date(2021, 8, 1), {}))  # type: ignore[arg-type]
     assert (row.status, row.skip_reason, row.streams) == ("skipped", method.SKIP_SHORT, {})
     assert row.data_through is None and monthly.manual_eligible(row)  # type: ignore[arg-type]
+
+
+def test_offset_suggestion_borrows_di_and_b_and_stores_nothing() -> None:
+    row = _skipped("3001512345", method.SKIP_SHORT)
+    donors = {
+        "di_median": 2.0,
+        "di_p25": 1.5,
+        "di_p75": 2.6,
+        "n": 12,
+        "n_candidates": 15,
+        "n_autofit_now": 0,
+        "radius_mi": 5.0,
+        "benches": ["BS2_S"],
+        "by_bench": {"BS2_S": 12},
+        "api10s": ["x"],
+        "autofit_api10s": [],
+    }
+    hdr = {"3001512345": ("3001512345", "ACTIVE", "delaware", "delaware", "BS2_S")}
+    session = MagicMock()
+    with (
+        patch.object(monthly, "_row", return_value=row),
+        patch.object(monthly, "_headers", return_value=hdr),
+        patch.object(monthly, "_monthly_frames", return_value={"3001512345": _well(8)}),
+        patch("app.pdp.service.cohort_donors", return_value=donors) as cd,
+    ):
+        got = monthly.suggest_manual(session, _DEAL, "3001512345", "oil")  # type: ignore[arg-type]
+        cd.return_value = None
+        with pytest.raises(monthly.PdpMonthlyError, match="fewer than 5 same-bench"):
+            monthly.suggest_manual(session, _DEAL, "3001512345", "gas")  # type: ignore[arg-type]
+    assert got["Di"] == 2.0 and got["anchor_date"] == "2021-01-01" and got["qi"] > 0
+    assert got["effective_decline"] == pytest.approx(monthly.effective_decline(2.0, got["b"]))
+    b = got["basis"]
+    assert (b["kind"], b["n"], b["radius_mi"], b["months_past_peak"]) == ("cohort_di", 12, 5.0, 7)
+    assert "api10s" not in b and b["b_source"] in ("bench", "subbasin", "default")
+    assert b["di_at_bound"] is False
+    assert row.streams == {} and row.status == "skipped"  # a suggestion changes nothing
+    # applied, the basis rides on the stream
+    sf = method.manual_stream(
+        "oil", qi=got["qi"], di=2.0, b=got["b"], df=0.08, anchor_month=date(2021, 1, 1), basis=b
+    )
+    assert method.StreamForecast.from_json(sf.to_json()).basis == b
