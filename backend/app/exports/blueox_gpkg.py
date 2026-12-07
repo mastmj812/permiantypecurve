@@ -134,10 +134,13 @@ class GpkgContext:
     context_wells: Mapping[str, ContextWellMeta] = field(default_factory=dict)  # api10 ->
 
 
-# Valued-PDP statuses this writer emits. The contract's fifth, `duc`
-# (a curve-keyed row with no monthly volumes), has no source on our
-# side yet and is refused rather than guessed.
-PDP_STATUSES: frozenset[str] = frozenset({"producing", "shut_in", "pdnp", "inactive"})
+# Valued-PDP statuses this writer emits. `duc` is the odd one: a drilled,
+# uncompleted well has no decline to forecast, so its row carries a
+# `curve_id` from this drop's curve catalog (the engineer's assignment),
+# both lateral lengths and no monthly volumes — the receiver scales the
+# curve and prices completion capex at its own TIL.
+DUC_STATUS = "duc"
+PDP_STATUSES: frozenset[str] = frozenset({"producing", "shut_in", "pdnp", "inactive", DUC_STATUS})
 PDP_VOLUME_SOURCES: frozenset[str] = frozenset({"seller_daily", "public_monthly", "mixed"})
 _YM_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
@@ -148,7 +151,11 @@ class PdpForecastWell:
     monthly volumes (gross 8/8ths wellhead, month 1 =
     ``forecast_start_month``; never historical actuals).
     ``water_bbl`` None = water not forecast. Header and stick fields are
-    optional display facts."""
+    optional display facts.
+
+    A ``duc`` row is curve-keyed instead: ``curve_id`` (a zone of this
+    drop, same basin), both laterals > 0, optional ``til_month``, and
+    EMPTY volume lists."""
 
     api10: str
     well_name: str
@@ -179,6 +186,8 @@ class PdpForecastWell:
     toe_lon: float | None = None
     toe_lat: float | None = None
     wellstick_wkt: str | None = None
+    curve_id: str | None = None  # duc rows only
+    til_month: str | None = None  # duc rows only, "YYYY-MM"
 
 
 @dataclass(frozen=True)
@@ -192,7 +201,27 @@ class PdpBlock:
     manifest: Sequence[tuple[str, str]] = ()
 
 
-def _validate_pdp(pdp: PdpBlock) -> None:
+def _validate_duc(w: PdpForecastWell, zones: Mapping[str, ZoneKey], where: str) -> list[str]:
+    errors: list[str] = []
+    key = zones.get(w.curve_id or "")
+    if key is None:
+        errors.append(f"{where}: DUC curve {w.curve_id!r} is not a zone of this drop")
+    elif key.basin != w.basin:
+        errors.append(f"{where}: DUC basin {w.basin!r} differs from curve {w.curve_id!r}")
+    for name, v in (
+        ("producing_lateral_ft", w.producing_lateral_ft),
+        ("drilled_lateral_ft", w.drilled_lateral_ft),
+    ):
+        if v is None or not math.isfinite(float(v)) or float(v) <= 0:
+            errors.append(f"{where}: DUC needs {name} > 0")
+    if w.oil_bbl or w.gas_mcf or w.water_bbl:
+        errors.append(f"{where}: a DUC row carries no monthly volumes (the curve stands in)")
+    if w.til_month is not None and not _YM_RE.match(w.til_month):
+        errors.append(f"{where}: til_month must be YYYY-MM")
+    return errors
+
+
+def _validate_pdp(pdp: PdpBlock, zones: Mapping[str, ZoneKey]) -> None:
     errors: list[str] = []
     seen: set[str] = set()
     for w in pdp.wells:
@@ -215,6 +244,11 @@ def _validate_pdp(pdp: PdpBlock) -> None:
             errors.append(f"{where}: forecast_start_month must be YYYY-MM")
         if w.data_through_month is not None and not _YM_RE.match(w.data_through_month):
             errors.append(f"{where}: data_through_month must be YYYY-MM")
+        if w.status == DUC_STATUS:
+            errors.extend(_validate_duc(w, zones, where))
+            continue
+        if w.curve_id is not None or w.til_month is not None:
+            errors.append(f"{where}: curve_id / til_month belong to DUC rows only")
         n = len(w.oil_bbl)
         if n < 1 or len(w.gas_mcf) != n or (w.water_bbl is not None and len(w.water_bbl) != n):
             errors.append(f"{where}: oil, gas and water need the same number of months (>= 1)")
@@ -248,8 +282,8 @@ def _pdp_rows(pdp: PdpBlock) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...
                 w.data_through_month,
                 w.volume_source,
                 int(w.downtime_applied),
-                None,  # curve_id — DUC rows only
-                None,  # til_month — DUC rows only
+                w.curve_id,  # DUC rows only
+                w.til_month,  # DUC rows only
                 w.unit_id,
                 w.county,
                 w.state,
@@ -856,7 +890,7 @@ def build_blueox_gpkg(
     pdp = pdp or PdpBlock()
     _validate(data, workbook=False)
     _validate_v2(data, ctx)
-    _validate_pdp(pdp)
+    _validate_pdp(pdp, ctx.zone_keys)
     pdp_catalog, pdp_monthly = _pdp_rows(pdp)
 
     stamp = f"{data.export_date.isoformat()}T00:00:00.000Z"

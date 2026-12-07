@@ -545,6 +545,74 @@ export interface BlueOxPdpStatus {
   n_monthly_signed: number;
   n_monthly_manual: number;
   n_monthly_excluded: number;
+  // DUC interest wells, and how many have a type curve assigned
+  n_ducs: number;
+  n_ducs_assigned: number;
+}
+
+// A DUC interest well against the saved drop (GET /deals/{id}/blueox-ducs).
+export interface DucAssignment {
+  zone_name: string;
+  producing_lateral_ft: number;
+  drilled_lateral_ft: number;
+  til_month: string | null;
+}
+
+export interface BlueOxDucRow {
+  api10: string;
+  well_name: string | null;
+  operator: string | null;
+  basin: string | null;
+  bench: string | null;
+  lateral_ft: number | null;
+  tvd_ft: number | null;
+  nri: number | null;
+  wi: number | null;
+  unit_id: string | null;
+  unit_overlap: number | null;
+  zones: { zone_name: string; in_unit: boolean }[];
+  suggested_zone: string | null;
+  planned_same_bench_in_unit: number;
+  assignment: DucAssignment | null;
+  problem: string | null;
+}
+
+async function ducDetail(r: Response, what: string): Promise<never> {
+  let msg = `${r.status}`;
+  try {
+    const body = (await r.json()) as { detail?: unknown };
+    if (typeof body.detail === "string") msg = body.detail;
+  } catch {
+    /* keep the status */
+  }
+  throw new Error(`${what} failed: ${msg}`);
+}
+
+export async function getBlueOxDucs(dealId: string): Promise<BlueOxDucRow[]> {
+  const r = await apiFetch(`/api/deals/${dealId}/blueox-ducs`);
+  if (!r.ok) return ducDetail(r, "read DUCs");
+  return (await r.json()) as BlueOxDucRow[];
+}
+
+// zone_name null clears the assignment.
+export async function putPdpDuc(
+  dealId: string,
+  api10: string,
+  body:
+    | { zone_name: null }
+    | {
+        zone_name: string;
+        producing_lateral_ft: number;
+        drilled_lateral_ft: number;
+        til_month: string | null;
+      },
+): Promise<void> {
+  const r = await apiFetch(`/api/deals/${dealId}/pdp/monthly/ducs/${api10}`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) return ducDetail(r, `assign DUC ${api10}`);
 }
 
 // PDP from public monthly production (deals with no seller data room).

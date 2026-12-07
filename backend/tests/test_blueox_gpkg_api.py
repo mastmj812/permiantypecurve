@@ -189,6 +189,8 @@ def test_unit_review_names_each_scenarios_land_unit(
         "n_monthly_signed": 0,
         "n_monthly_manual": 0,
         "n_monthly_excluded": 0,
+        "n_ducs": 0,
+        "n_ducs_assigned": 0,
     }
     assert body["units"] == []
     # zone benches resolve from config alone, Land file or not
@@ -288,7 +290,7 @@ def test_pdp_forecasts_ride_only_when_asked(
     )
     seen: dict[str, Any] = {}
 
-    def _assemble(_s: Any, _deal: Any, in_drop: Any) -> PdpBlock:
+    def _assemble(_s: Any, _deal: Any, in_drop: Any, **_kw: Any) -> PdpBlock:
         seen["in_drop"] = in_drop
         return block
 

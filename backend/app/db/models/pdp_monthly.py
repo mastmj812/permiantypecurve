@@ -46,6 +46,10 @@ class PdpMonthlyForecast(Base):
     # Land's well_interests at run time (sums over the well's rows).
     nri: Mapped[float | None] = mapped_column(Float)
     wi: Mapped[float | None] = mapped_column(Float)
+    # A DUC's type-curve assignment (the engineer's): {"zone_name",
+    # "producing_lateral_ft", "drilled_lateral_ft", "til_month"}. NULL =
+    # none. Used only while the well is a DUC (skip_reason says so).
+    duc: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     # Engineer's call: the well stays out of the drop (it is still refitted).
     excluded: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=false()

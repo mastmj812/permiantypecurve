@@ -459,7 +459,8 @@ def test_pdp_forecasts_are_forecast_only_months_that_tie(tmp_path: Path) -> None
     [
         ({"api10": "42329"}, "api10 must be 10 digits"),
         ({"basin": "cbp"}, "basin 'cbp'"),
-        ({"status": "duc"}, "status 'duc'"),
+        ({"status": "drilling"}, "status 'drilling'"),
+        ({"curve_id": "WCA_1_S"}, "belong to DUC rows only"),
         ({"volume_source": "novi"}, "volume_source"),
         ({"forecast_start_month": "2026-13"}, "forecast_start_month must be YYYY-MM"),
         ({"gas_mcf": (1.0,)}, "same number of months"),
@@ -477,3 +478,66 @@ def test_pdp_refusals(over: dict[str, Any], msg: str) -> None:
         build_blueox_gpkg(
             data, ctx, PdpBlock(wells=(_pdp_well("4232912345"), _pdp_well("4232912345")))
         )
+
+
+# --- DUC rows: curve-keyed, no monthly volumes --------------------------------
+
+
+def _duc_well(api10: str = "4232955555", **over: Any) -> PdpForecastWell:
+    return _pdp_well(
+        api10,
+        **{
+            "status": "duc",
+            "oil_bbl": (),
+            "gas_mcf": (),
+            "water_bbl": None,
+            "data_through_month": None,
+            "downtime_applied": False,
+            "volume_source": "public_monthly",
+            "curve_id": "WCB_1_REAGAN",
+            "til_month": "2027-03",
+            "forecast_start_month": "2027-03",
+            "producing_lateral_ft": 10_150.0,
+            "drilled_lateral_ft": 10_400.0,
+            **over,
+        },
+    )
+
+
+def test_a_duc_row_is_keyed_to_a_curve_and_carries_no_months(tmp_path: Path) -> None:
+    data, ctx = _fixture()
+    path = tmp_path / "duc.gpkg"
+    path.write_bytes(
+        build_blueox_gpkg(data, ctx, PdpBlock(wells=(_pdp_well("4232912345"), _duc_well())))
+    )
+    conn = sqlite3.connect(path)
+    row = conn.execute(
+        "SELECT status, curve_id, til_month, eur_oil_bbl, eur_gas_mcf, producing_lateral_ft, "
+        "drilled_lateral_ft, data_through_month, forecast_start_month FROM pdp_forecast_catalog "
+        "WHERE api10 = '4232955555'"
+    ).fetchone()
+    assert row == ("duc", "WCB_1_REAGAN", "2027-03", 0.0, 0.0, 10_150.0, 10_400.0, None, "2027-03")
+    assert conn.execute(
+        "SELECT count(*) FROM pdp_forecast_monthly WHERE api10 = '4232955555'"
+    ).fetchone() == (0,)
+    assert conn.execute(
+        "SELECT curve_id, til_month FROM pdp_forecast_catalog WHERE api10 = '4232912345'"
+    ).fetchone() == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("over", "msg"),
+    [
+        ({"curve_id": "NOT_A_ZONE"}, "is not a zone of this drop"),
+        ({"curve_id": None}, "is not a zone of this drop"),
+        ({"curve_id": LONG_NAME}, "DUC basin 'midland' differs"),  # a delaware curve
+        ({"drilled_lateral_ft": None}, "DUC needs drilled_lateral_ft > 0"),
+        ({"producing_lateral_ft": 0.0}, "DUC needs producing_lateral_ft > 0"),
+        ({"oil_bbl": (1.0,), "gas_mcf": (1.0,)}, "carries no monthly volumes"),
+        ({"til_month": "2027-3"}, "til_month must be YYYY-MM"),
+    ],
+)
+def test_duc_refusals(over: dict[str, Any], msg: str) -> None:
+    data, ctx = _fixture()
+    with pytest.raises(BlueOxContractError, match=msg):
+        build_blueox_gpkg(data, ctx, PdpBlock(wells=(_duc_well(**over),)))

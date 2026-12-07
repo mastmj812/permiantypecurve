@@ -31,6 +31,7 @@ import {
   putLandPackage,
   runPdpMonthly,
 } from "../api/deals";
+import { BlueOxDucTable } from "./BlueOxDucTable";
 import { type TypeCurveSummary, listTypeCurves } from "../api/typeCurves";
 import { defaultZoneName, zoneNameError } from "../api/zoneName";
 import {
@@ -126,6 +127,8 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
   const [includePdp, setIncludePdp] = useState<boolean | null>(null);
   // Monthly PDP review table (loaded on demand; null = not opened).
   const [pdpm, setPdpm] = useState<{ summary: PdpMonthlySummary; rows: PdpMonthlyRow[] } | null>(null);
+  // DUC curve-assignment table (v2 section), opened on demand.
+  const [ducsOpen, setDucsOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   // Zone index whose scenario-scope picker is expanded (null = none).
@@ -1031,6 +1034,7 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
               <input type="checkbox" checked={withPdp}
                 onChange={(e) => setIncludePdp(e.target.checked)} />
               {" "}include PDP forecasts — {pdpTotal} wells
+              {pdp.n_ducs_assigned > 0 ? ` + ${pdp.n_ducs_assigned} DUC rows` : ""}
               {pdp.n_wells > 0 && (
                 <span className={pdpAllLocked ? "muted" : undefined}
                   style={pdpAllLocked ? undefined : { color: "#b45309", fontWeight: 600 }}>
@@ -1048,6 +1052,20 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
                 </span>
               )}
             </label>
+          )}
+          {pdp && pdp.n_ducs > 0 && (
+            <div style={{ fontSize: 14, marginBottom: 6 }}>
+              <span
+                style={pdp.n_ducs_assigned < pdp.n_ducs ? { color: "#b45309", fontWeight: 600 } : undefined}
+                title="A drilled, uncompleted well has no decline to forecast. It rides the v2 package as a DUC row keyed to one of this drop's curves; Blue Ox scales the curve and prices completion capex. Without a curve it is not in the file.">
+                DUCs among Land's interest wells: {pdp.n_ducs_assigned} of {pdp.n_ducs} have a
+                curve
+              </span>{" "}
+              <button type="button" className="link-btn" onClick={() => setDucsOpen((v) => !v)}>
+                {ducsOpen ? "hide" : "assign curves"}
+              </button>
+              {ducsOpen && <BlueOxDucTable dealId={deal.id} onChanged={() => void reloadV2()} />}
+            </div>
           )}
           {cfg.narvi_selections.length > 0 && (
             <table style={{ width: "100%", fontSize: 14, borderCollapse: "collapse" }}>

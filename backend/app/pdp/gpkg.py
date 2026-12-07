@@ -35,7 +35,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from typing import Any
 
@@ -49,6 +49,7 @@ from app.exports.blueox_pdp import FORECAST_METHOD, PDP_STREAMS
 from app.forecasting import daily
 from app.forecasting import pdp_monthly as monthly_method
 from app.pdp.export import PdpExportError, build_well, month_starts
+from app.pdp.monthly import SKIP_DUC
 from app.pdp.service import SELLER_PDNP_CATEGORY, PdpConfig, PdpConfigError, load_daily
 
 MAX_MONTHS = 600
@@ -96,6 +97,8 @@ class PdpSummary:
     n_monthly_signed: int = 0  # every stream locked
     n_monthly_manual: int = 0  # at least one engineer-set stream
     n_monthly_excluded: int = 0  # kept out of the drop by the engineer
+    n_ducs: int = 0  # DUC interest wells
+    n_ducs_assigned: int = 0  # ... with a type curve assigned (and not excluded)
 
 
 def summary(session: Session, deal: Deal) -> PdpSummary:
@@ -112,8 +115,11 @@ def summary(session: Session, deal: Deal) -> PdpSummary:
             PdpMonthlyForecast.data_through,
             PdpMonthlyForecast.excluded,
             PdpMonthlyForecast.streams,
+            PdpMonthlyForecast.skip_reason,
+            PdpMonthlyForecast.duc,
         ).where(PdpMonthlyForecast.deal_id == deal.id)
     ).all()
+    ducs = [m for m in monthly if m[1] == "skipped" and m[5] == SKIP_DUC]
     fc = [m for m in monthly if m[1] != "skipped" and m[0] not in daily_apis]
     live = [m for m in fc if not m[3]]
 
@@ -137,6 +143,8 @@ def summary(session: Session, deal: Deal) -> PdpSummary:
         n_monthly_signed=sum(1 for m in live if _all_locked(m[4])),
         n_monthly_manual=sum(1 for m in live if _any_manual(m[4])),
         n_monthly_excluded=len(fc) - len(live),
+        n_ducs=len(ducs),
+        n_ducs_assigned=sum(1 for m in ducs if m[6] and not m[3]),
     )
 
 
@@ -447,10 +455,89 @@ def _monthly_review_status(rows: list[PdpMonthlyForecast], n_excluded: int) -> s
     )
 
 
+DUC_BASIS = (
+    "drilled, uncompleted interest wells: no monthly volumes; each row names one of this drop's "
+    "curves (curve_id), assigned by the engineer, with its producing and drilled lateral. "
+    "forecast_start_month is the stated TIL month when there is one, else the export month "
+    "(a placeholder, not a schedule)"
+)
+
+
+def _duc_wells(
+    session: Session,
+    deal: Deal,
+    context: Mapping[str, tuple[str, InventoryRow]],
+    exclude: set[str],
+    export_month: str,
+    duc_units: Mapping[str, str],
+) -> tuple[list[PdpForecastWell], list[tuple[str, Any]]]:
+    """DUC interest wells with a curve assigned -> curve-keyed rows."""
+    rows = [
+        r
+        for r in session.execute(
+            select(PdpMonthlyForecast).where(PdpMonthlyForecast.deal_id == deal.id)
+        ).scalars()
+        if r.status == "skipped" and r.skip_reason == SKIP_DUC and r.api10 not in exclude
+    ]
+    assigned = [r for r in rows if r.duc and not r.excluded]
+    if not rows:
+        return [], []
+    headers = _headers(session, sorted(r.api10 for r in assigned)) if assigned else {}
+    wells: list[PdpForecastWell] = []
+    problems: list[str] = []
+    for r in sorted(assigned, key=lambda x: x.api10):
+        hdr = headers.get(r.api10)
+        duc = r.duc or {}
+        if hdr is None or hdr[3] not in VALID_BASINS:
+            problems.append(f"{r.api10}: cannot be keyed (wells table / basin)")
+            continue
+        til = duc.get("til_month") or None
+        base = _well(
+            r.api10,
+            hdr,
+            str(hdr[1] or r.api10),
+            context.get(r.api10),
+            months=[date.fromisoformat(f"{til or export_month}-01")],
+            oil=[],
+            gas=[],
+            water=None,
+            status="duc",
+            data_through=date.fromisoformat(f"{export_month}-01"),
+            volume_source=MONTHLY_SOURCE,
+        )
+        wells.append(
+            replace(
+                base,
+                data_through_month=None,
+                downtime_applied=False,
+                unit_id=base.unit_id or duc_units.get(r.api10),
+                producing_lateral_ft=duc.get("producing_lateral_ft"),
+                drilled_lateral_ft=duc.get("drilled_lateral_ft"),
+                curve_id=duc.get("zone_name"),
+                til_month=til,
+            )
+        )
+    if problems:
+        raise PdpExportError("DUC rows: " + "; ".join(problems))
+    by_curve: dict[str, int] = {}
+    for w in wells:
+        by_curve[str(w.curve_id)] = by_curve.get(str(w.curve_id), 0) + 1
+    manifest: list[tuple[str, Any]] = [
+        ("pdp_duc_wells", len(wells)),
+        ("pdp_duc_basis", DUC_BASIS),
+        ("pdp_duc_curves", "; ".join(f"{k} x{v}" for k, v in sorted(by_curve.items())) or "none"),
+        ("pdp_duc_wells_without_curve", len(rows) - len(wells)),
+    ]
+    return wells, manifest
+
+
 def assemble_block(
     session: Session,
     deal: Deal,
     context: Mapping[str, tuple[str, InventoryRow]] | None = None,
+    *,
+    export_month: str | None = None,
+    duc_units: Mapping[str, str] | None = None,
 ) -> PdpBlock:
     """Every well with a PDP forecast on the deal -> :class:`PdpBlock`:
     the daily-data wells, then every other well of the monthly run.
@@ -467,9 +554,25 @@ def assemble_block(
     if daily_rows:
         wells, manifest = _daily_wells(session, deal, daily_rows, ctx)
     m_wells, m_manifest = _monthly_wells(session, deal, ctx, {w.api10 for w in wells})
-    if not wells and not m_wells:
+    d_wells, d_manifest = _duc_wells(
+        session,
+        deal,
+        ctx,
+        {w.api10 for w in (*wells, *m_wells)},
+        export_month or date.today().strftime("%Y-%m"),
+        duc_units or {},
+    )
+    if not wells and not m_wells and not d_wells:
         raise PdpExportError(
             "no PDP forecasts for this deal — run the PDP tab forecast or the monthly PDP run"
         )
-    lines = [("pdp_forecast_wells", len(wells) + len(m_wells)), *manifest, *m_manifest]
-    return PdpBlock(wells=(*wells, *m_wells), manifest=tuple((k, str(v)) for k, v in lines))
+    # pdp_forecast_wells counts the wells with a FORECAST; DUC rows are counted apart
+    lines = [
+        ("pdp_forecast_wells", len(wells) + len(m_wells)),
+        *manifest,
+        *m_manifest,
+        *d_manifest,
+    ]
+    return PdpBlock(
+        wells=(*wells, *m_wells, *d_wells), manifest=tuple((k, str(v)) for k, v in lines)
+    )
