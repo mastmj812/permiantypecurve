@@ -958,7 +958,7 @@ function WellReview({
         <p className="muted">
           No {missing.join(" / ")} forecast for this well
           {monthly
-            ? " (Texas water is a vendor allocation and is not forecast; other streams: still near their peak or no production)."
+            ? " (no production on that stream)."
             : " (no production on that stream)."}
         </p>
       )}

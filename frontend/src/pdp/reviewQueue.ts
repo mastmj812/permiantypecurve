@@ -61,10 +61,25 @@ export function wellStatus(w: QueueWell): WellStatus {
   return n > 0 ? "partial" : "open";
 }
 
-export function wellFlags(w: QueueWell): string[] {
-  return [...new Set(streamRows(w).flatMap((r) => r.review_flags))].filter(
-    (f) => f !== "at_bound",
+/** Monthly source: reported water that is not a meter (most Texas wells —
+ *  a vendor calculation). Its fit flags are noise, not review work. */
+function unmeteredWater(r: PdpRow): boolean {
+  return (
+    r.source === "monthly" &&
+    r.stream === "water" &&
+    r.method !== "none" &&
+    r.water_source !== "measured"
   );
+}
+
+export function wellFlags(w: QueueWell): string[] {
+  return [
+    ...new Set(
+      streamRows(w)
+        .filter((r) => !unmeteredWater(r))
+        .flatMap((r) => r.review_flags),
+    ),
+  ].filter((f) => f !== "at_bound");
 }
 
 export function wellRank(w: QueueWell): number {

@@ -128,6 +128,10 @@ export interface PdpRow {
   // reported / fit volume over the trailing 6 months; null on manual
   anchor_ratio?: number | null;
   trailing_rate?: number | null;
+  // wells.water_source: how far the well's reported WATER can be trusted
+  // ("measured" | "calculated" | "indeterminate" | "insufficient" | null).
+  // Most Texas public water is a vendor calculation, not a meter.
+  water_source?: string | null;
   well_status?: string;
   // why the method did not forecast the well (well_status "skipped")
   skip_reason?: string | null;
