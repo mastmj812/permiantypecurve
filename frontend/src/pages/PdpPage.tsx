@@ -11,6 +11,13 @@
 // unsigned well with no flag beyond at_bound. Manual params, windows and
 // locks survive every re-run.
 //
+// Deals with NO data room use the same review on a second source: PDP
+// forecasts from public MONTHLY production (backend
+// app/forecasting/pdp_monthly.py, scope = Land's well_interests). The
+// queue is then ordered by net oil rate, the override is manual
+// parameters (no fit window), and a well can be EXCLUDED from the drop.
+// The source switch sits next to the deal picker.
+//
 // Conventions on screen: Di is NOMINAL per year with the 1-yr effective
 // alongside (anchor = from the params' t = 0; fwd = the year after
 // data_through). Rates are producing-day; volumes are calendar (x uptime).
@@ -31,15 +38,21 @@ import {
   PDP_FLAG_SHORT,
   PDP_FLAG_TEXT,
   STREAM_COLOR,
+  excludeMonthlyWells,
+  fetchPdpMonthlySeries,
   fetchPdpSeries,
   getPdpConfig,
   listPdpForecasts,
+  listPdpMonthlyForecasts,
   listVdrSources,
+  lockMonthlyWells,
   lockWells,
   patchPdpForecast,
+  patchPdpMonthlyForecast,
   putPdpConfig,
   putWellUptime,
   runPdpForecast,
+  runPdpMonthlyForecast,
   syncPdp,
   type PdpPatch,
   type PdpRow,
@@ -51,13 +64,17 @@ import { PdpExportPanel } from "../components/PdpExportPanel";
 import { PdpHelp } from "../components/PdpHelp";
 import { PdpStreamPanel } from "../components/PdpStreamPanel";
 import {
+  cleanMonthly,
   cleanUnsigned,
+  filterMonthly,
   groupWells,
   nextUnsigned,
+  orderMonthlyQueue,
   orderQueue,
   stepQueue,
   wellFlags,
   wellStatus,
+  type MonthlyFilter,
   type QueueWell,
 } from "../pdp/reviewQueue";
 import { useMapStore } from "../store/mapStore";
@@ -92,6 +109,9 @@ const STATUS_MARK: Record<string, string> = {
 export function PdpPage() {
   const dealId = useMapStore((s) => s.pdpDealId);
   const setDealId = useMapStore((s) => s.setPdpDealId);
+  const source = useMapStore((s) => s.pdpSource);
+  const setSource = useMapStore((s) => s.setPdpSource);
+  const monthly = source === "monthly";
   const selection = useMapStore((s) => s.pdpSelection);
   const setSelection = useMapStore((s) => s.setPdpSelection);
   const current = selection?.api10 ?? null;
@@ -113,6 +133,7 @@ export function PdpPage() {
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
   const [showExport, setShowExport] = useState(false);
+  const [filter, setFilter] = useState<MonthlyFilter>("all");
 
   useEffect(() => {
     listDeals()
@@ -133,7 +154,20 @@ export function PdpPage() {
           setVdrId(cfg?.vdr_id ?? "");
           setIncludePdnp(!!cfg?.include_pdnp);
         }
-        const r = await listPdpForecasts(dealId);
+        if (source === null) {
+          // First look at this deal: a data room means the daily source;
+          // otherwise monthly when a monthly run exists.
+          const m = cfg?.vdr_id ? [] : await listPdpMonthlyForecasts(dealId);
+          if (!cancelled) {
+            setRows([]);
+            setSource(m.length > 0 ? "monthly" : "daily");
+          }
+          return;
+        }
+        const r =
+          source === "monthly"
+            ? await listPdpMonthlyForecasts(dealId)
+            : await listPdpForecasts(dealId);
         if (!cancelled) setRows(r);
       } catch (e) {
         if (!cancelled) setError(String(e));
@@ -142,12 +176,31 @@ export function PdpPage() {
     return () => {
       cancelled = true;
     };
-  }, [dealId, reload]);
+  }, [dealId, reload, source, setSource]);
 
-  const queue = useMemo(() => orderQueue(groupWells(rows)), [rows]);
-  const signed = queue.filter((w) => wellStatus(w) === "signed").length;
-  const clean = useMemo(() => cleanUnsigned(queue), [queue]);
-  const currentWell = queue.find((w) => w.api10 === current) ?? null;
+  // `all` = every forecast well of the source; `queue` = what the table
+  // shows and N / P / Accept walk (the monthly filter narrows it).
+  const all = useMemo(
+    () =>
+      monthly ? orderMonthlyQueue(groupWells(rows)) : orderQueue(groupWells(rows)),
+    [rows, monthly],
+  );
+  const queue = useMemo(
+    () => (monthly ? filterMonthly(all, filter) : all),
+    [all, monthly, filter],
+  );
+  const inDrop = all.filter((w) => !w.excluded);
+  const signed = inDrop.filter((w) => wellStatus(w) === "signed").length;
+  const nExcluded = all.length - inDrop.length;
+  const clean = useMemo(
+    () => (monthly ? cleanMonthly(queue) : cleanUnsigned(queue)),
+    [queue, monthly],
+  );
+  const currentWell = all.find((w) => w.api10 === current) ?? null;
+  const netOil = useMemo(
+    () => inDrop.reduce((a, w) => a + (w.net ?? 0), 0),
+    [inDrop],
+  );
 
   const totals = useMemo(() => {
     const t: Record<PdpStream, { cum: number; rem: number }> = {
@@ -156,6 +209,7 @@ export function PdpPage() {
       water: { cum: 0, rem: 0 },
     };
     for (const r of rows) {
+      if (r.excluded) continue;
       t[r.stream].cum += r.cum_to_date;
       t[r.stream].rem += r.remaining;
     }
@@ -199,6 +253,13 @@ export function PdpPage() {
   const doForecast = () =>
     dealId &&
     void run("forecasting", async () => {
+      if (monthly) {
+        const m = await runPdpMonthlyForecast(dealId);
+        const counts = Object.entries(m.by_status)
+          .map(([k, v]) => `${v} ${k.replace("_", "-")}`)
+          .join(", ");
+        return `${m.n_interest_wells} interest wells through ${m.as_of_month}: ${counts}; ${m.streams_kept} manual or locked streams kept`;
+      }
       const r = await runPdpForecast(dealId);
       return Object.entries(r.counts)
         .map(([k, v]) => `${v} ${k.replace("_", " ")}`)
@@ -209,7 +270,12 @@ export function PdpPage() {
     dealId &&
     current &&
     void run(label, async () => {
-      await patchPdpForecast(dealId, current, stream, body);
+      await (monthly ? patchPdpMonthlyForecast : patchPdpForecast)(
+        dealId,
+        current,
+        stream,
+        body,
+      );
       return null;
     });
 
@@ -220,22 +286,34 @@ export function PdpPage() {
       return v === null ? "uptime override cleared" : `uptime set to ${v}`;
     });
 
+  const lock = monthly ? lockMonthlyWells : lockWells;
+
   const accept = useCallback(() => {
     if (!dealId || !current || busy) return;
     const next = nextUnsigned(queue, current);
     void run("accepting", async () => {
-      await lockWells(dealId, [current]);
+      await lock(dealId, [current]);
       select(next);
       return next ? null : "every well is signed off";
     });
-  }, [dealId, current, busy, queue, run, select]);
+  }, [dealId, current, busy, queue, run, select, lock]);
 
   const unlockWell = () =>
     dealId &&
     current &&
     void run("unlocking", async () => {
-      await lockWells(dealId, [current], false);
+      await lock(dealId, [current], false);
       return null;
+    });
+
+  // Monthly source: keep a well out of the v2 package (or put it back).
+  const setExcluded = (api10: string, excluded: boolean) =>
+    dealId &&
+    void run(excluded ? "excluding" : "including", async () => {
+      await excludeMonthlyWells(dealId, [api10], excluded);
+      return excluded
+        ? "well left out of the drop (its forecast is kept)"
+        : "well back in the drop";
     });
 
   const acceptClean = () => {
@@ -248,7 +326,7 @@ export function PdpPage() {
     )
       return;
     void run("accepting clean wells", async () => {
-      const r = await lockWells(
+      const r = await lock(
         dealId,
         clean.map((w) => w.api10),
       );
@@ -297,6 +375,24 @@ export function PdpPage() {
             ))}
           </select>
         </label>
+        <label
+          className="toolbar-group"
+          title="Seller daily = forecasts fit on the data room's daily production. Public monthly = deals with no data room: every well in Land's well_interests, fit on warehouse monthly production."
+        >
+          <span className="toolbar-label">Source</span>
+          <select
+            value={source ?? "daily"}
+            disabled={!dealId || !!busy}
+            onChange={(e) =>
+              setSource(e.target.value === "monthly" ? "monthly" : "daily")
+            }
+          >
+            <option value="daily">Seller daily (data room)</option>
+            <option value="monthly">Public monthly</option>
+          </select>
+        </label>
+        {!monthly && (
+        <>
         <label className="toolbar-group">
           <span className="toolbar-label">Data room</span>
           <select
@@ -340,22 +436,31 @@ export function PdpPage() {
         >
           Sync daily
         </button>
+        </>
+        )}
         <button
           type="button"
           className="tb-btn-primary"
           disabled={!dealId || !!busy}
           onClick={doForecast}
+          title={
+            monthly
+              ? "Refit every well in Land's well_interests from warehouse monthly production (about a minute). Manual parameters, locks and exclusions are kept."
+              : undefined
+          }
         >
-          Run forecast
+          {monthly ? "Run monthly forecast" : "Run forecast"}
         </button>
-        <button
-          type="button"
-          className="tb-btn"
-          disabled={!dealId || rows.length === 0}
-          onClick={() => setShowExport((v) => !v)}
-        >
-          Export to Blue Ox…
-        </button>
+        {!monthly && (
+          <button
+            type="button"
+            className="tb-btn"
+            disabled={!dealId || rows.length === 0}
+            onClick={() => setShowExport((v) => !v)}
+          >
+            Export to Blue Ox…
+          </button>
+        )}
         <button
           type="button"
           className={helpOpen ? "tb-btn tb-active" : "tb-btn"}
@@ -381,16 +486,26 @@ export function PdpPage() {
                 {s === "gas" ? "MMcf" : "Mbbl"}
               </span>
             ))}
+            {monthly && (
+              <span title="trailing-6-month calendar-day oil rate × NRI, wells in the drop">
+                net oil <strong>{netOil.toFixed(1)}</strong> bbl/d
+              </span>
+            )}
             {firstRow && (
               <span className="muted">
-                data through {firstRow.data_through}
+                data through{" "}
+                {monthly
+                  ? rows
+                      .reduce((a, r) => (r.data_through > a ? r.data_through : a), "")
+                      .slice(0, 7)
+                  : firstRow.data_through}
               </span>
             )}
           </span>
         )}
       </div>
       {helpOpen && <PdpHelp onClose={() => setHelpOpen(false)} />}
-      {showExport && dealId && (
+      {showExport && dealId && !monthly && (
         <PdpExportPanel dealId={dealId} onClose={() => setShowExport(false)} />
       )}
       {error && <div className="alert alert-error">{error}</div>}
@@ -398,7 +513,7 @@ export function PdpPage() {
 
       <div className="pdp-body">
         <div className="pdp-wells">
-          {queue.length > 0 && (
+          {all.length > 0 && (
             <div className="pdp-queue-head">
               <div
                 className="pdp-progress"
@@ -406,18 +521,37 @@ export function PdpPage() {
               >
                 <div
                   className="pdp-progress-bar"
-                  style={{ width: `${(100 * signed) / queue.length}%` }}
+                  style={{
+                    width: `${(100 * signed) / Math.max(inDrop.length, 1)}%`,
+                  }}
                 />
                 <span>
-                  {signed} of {queue.length} wells signed off
+                  {signed} of {inDrop.length} wells signed off
+                  {nExcluded > 0 ? ` · ${nExcluded} excluded` : ""}
                 </span>
               </div>
+              {monthly && (
+                <select
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value as MonthlyFilter)}
+                  title="which wells the queue lists; N / P / Accept walk the listed wells"
+                >
+                  <option value="all">All {all.length}</option>
+                  <option value="top100">Top 100 by net oil</option>
+                  <option value="flagged">Flagged</option>
+                  <option value="open">Not signed off</option>
+                </select>
+              )}
               <button
                 type="button"
                 className="tb-btn"
                 disabled={!!busy || clean.length === 0}
                 onClick={acceptClean}
-                title="Lock every stream of each unsigned well with no flag beyond at-bound"
+                title={
+                  monthly
+                    ? "Lock every stream of each listed, unsigned well with no flag at all"
+                    : "Lock every stream of each unsigned well with no flag beyond at-bound"
+                }
               >
                 Accept clean wells ({clean.length})
               </button>
@@ -429,6 +563,11 @@ export function PdpPage() {
                 <th />
                 <th>Well</th>
                 <th>Bench</th>
+                {monthly && (
+                  <th title="trailing-6-month calendar-day oil rate × NRI, bbl/d">
+                    Net oil
+                  </th>
+                )}
                 <th title="remaining oil, Mbbl">Oil rem</th>
                 <th>Flags</th>
               </tr>
@@ -441,16 +580,27 @@ export function PdpPage() {
                     key={w.api10}
                     className={[
                       w.api10 === current ? "row-selected" : "",
-                      st === "signed" ? "row-signed" : "",
+                      st === "signed" || w.excluded ? "row-signed" : "",
                     ].join(" ")}
                     onClick={() => select(w.api10)}
                     style={{ cursor: "pointer" }}
                   >
-                    <td className="pdp-status" title={st}>
-                      {STATUS_MARK[st]}
+                    <td
+                      className="pdp-status"
+                      title={w.excluded ? "excluded from the drop" : st}
+                    >
+                      {w.excluded ? "✕" : STATUS_MARK[st]}
                     </td>
-                    <td title={w.api10}>{w.name}</td>
+                    <td
+                      title={w.api10}
+                      style={
+                        w.excluded ? { textDecoration: "line-through" } : undefined
+                      }
+                    >
+                      {w.name}
+                    </td>
                     <td>{w.bench ?? "—"}</td>
+                    {monthly && <td>{(w.net ?? 0).toFixed(2)}</td>}
                     <td>
                       {w.byStream.oil ? kvol(w.byStream.oil.remaining) : "—"}
                     </td>
@@ -472,8 +622,9 @@ export function PdpPage() {
           </table>
           {dealId && rows.length === 0 && !busy && (
             <p className="muted">
-              No PDP forecasts yet — pick the data room, Save, Sync daily, then
-              Run forecast.
+              {monthly
+                ? "No monthly PDP forecast yet — store Land's package on the deal (Blue Ox drop screen), then Run monthly forecast."
+                : "No PDP forecasts yet — pick the data room, Save, Sync daily, then Run forecast."}
             </p>
           )}
         </div>
@@ -484,6 +635,8 @@ export function PdpPage() {
               dealId={dealId}
               well={currentWell}
               busy={!!busy}
+              monthly={monthly}
+              onExclude={setExcluded}
               position={
                 queue.findIndex((w) => w.api10 === currentWell.api10) + 1
               }
@@ -538,6 +691,8 @@ interface ReviewProps {
   onUnlock: () => void;
   onPatch: (stream: PdpStream, body: PdpPatch, label: string) => void;
   onUptime: (api10: string, v: number | null) => void;
+  monthly: boolean;
+  onExclude: (api10: string, excluded: boolean) => void;
 }
 
 function WellReview({
@@ -551,6 +706,8 @@ function WellReview({
   onUnlock,
   onPatch,
   onUptime,
+  monthly,
+  onExclude,
 }: ReviewProps) {
   const [series, setSeries] = useState<Partial<Record<PdpStream, PdpSeries>>>(
     {},
@@ -594,7 +751,15 @@ function WellReview({
     setSeries({});
     void Promise.all(
       keyed.map(
-        async ([s]) => [s, await fetchPdpSeries(dealId, api10, s)] as const,
+        async ([s]) =>
+          [
+            s,
+            await (monthly ? fetchPdpMonthlySeries : fetchPdpSeries)(
+              dealId,
+              api10,
+              s,
+            ),
+          ] as const,
       ),
     )
       .then((pairs) => {
@@ -604,7 +769,7 @@ function WellReview({
     return () => {
       cancelled = true;
     };
-  }, [dealId, fetchKey]);
+  }, [dealId, fetchKey, monthly]);
 
   const uptimeNow = first?.uptime_factor;
   useEffect(() => {
@@ -619,8 +784,12 @@ function WellReview({
         <div>
           <strong>{well.name}</strong>{" "}
           <span className="muted">
-            {well.api10} · {well.bench ?? "—"} · {position} of {total}
+            {well.api10} · {well.bench ?? "—"} ·{" "}
+            {position > 0 ? `${position} of ${total}` : "not in this list"}
           </span>{" "}
+          {well.excluded && (
+            <span className="badge badge-warn">excluded from the drop</span>
+          )}{" "}
           {status === "signed" && (
             <span className="badge badge-ok">signed off</span>
           )}
@@ -655,6 +824,17 @@ function WellReview({
               Unlock well
             </button>
           )}
+          {monthly && (
+            <button
+              type="button"
+              className="tb-btn"
+              disabled={busy}
+              onClick={() => onExclude(well.api10, !well.excluded)}
+              title="An excluded well is not written to the v2 package, so Blue Ox does not value it. Its forecast is kept and still refits on a re-run."
+            >
+              {well.excluded ? "Include in drop" : "Exclude from drop"}
+            </button>
+          )}
           <button
             type="button"
             className="tb-btn-primary"
@@ -666,7 +846,22 @@ function WellReview({
           </button>
         </div>
       </div>
-      {first && (
+      {first && monthly && (
+        <div className="pdp-uptime-row">
+          <span className="muted">
+            {first.operator ?? "—"} · NRI{" "}
+            {(100 * (first.nri ?? 0)).toFixed(4)}% · WI{" "}
+            {(100 * (first.wi ?? 0)).toFixed(4)}% · net oil{" "}
+            <strong>{(first.net_oil_rate ?? 0).toFixed(2)}</strong> bbl/d ·
+            public monthly data through {first.data_through.slice(0, 7)} ·
+            calendar-day rates (downtime is in the level)
+            {first.well_status && first.well_status !== "producing"
+              ? ` · ${first.well_status.replace("_", "-")}: zero forecast`
+              : ""}
+          </span>
+        </div>
+      )}
+      {first && !monthly && (
         <div className="pdp-uptime-row">
           <span className="muted">
             Well uptime {first.uptime_factor.toFixed(3)}
@@ -711,13 +906,16 @@ function WellReview({
             busy={busy}
             chartWidth={Math.min(width - 4, 1100)}
             onPatch={onPatch}
+            monthly={monthly}
           />
         ) : null;
       })}
       {missing.length > 0 && (
         <p className="muted">
-          No {missing.join(" / ")} forecast for this well (no production on that
-          stream).
+          No {missing.join(" / ")} forecast for this well
+          {monthly
+            ? " (Texas water is a vendor allocation and is not forecast; other streams: still near their peak or no production)."
+            : " (no production on that stream)."}
         </p>
       )}
     </div>

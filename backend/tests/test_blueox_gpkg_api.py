@@ -186,6 +186,9 @@ def test_unit_review_names_each_scenarios_land_unit(
         "n_monthly_wells": 0,
         "n_monthly_skipped": 0,
         "monthly_data_through": None,
+        "n_monthly_signed": 0,
+        "n_monthly_manual": 0,
+        "n_monthly_excluded": 0,
     }
     assert body["units"] == []
     # zone benches resolve from config alone, Land file or not

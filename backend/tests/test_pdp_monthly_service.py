@@ -75,6 +75,9 @@ def _review(api10: str, status: str, rate: float | None, nri: float, **kw: Any) 
         "oil_anchor": kw.get("anchor"),
         "flags": kw.get("flags", []),
         "data_through": kw.get("through"),
+        "excluded": kw.get("excluded", False),
+        "signed": kw.get("signed", False),
+        "manual": kw.get("manual", False),
     }
 
 
@@ -116,6 +119,7 @@ def _monthly_row(api10: str, status: str = "producing") -> SimpleNamespace:
         streams={s: sf.to_json() for s, sf in f.streams.items()},
         created_at=datetime(2026, 12, 5, tzinfo=UTC),
         skip_reason=None,
+        excluded=False,
     )
 
 
@@ -167,3 +171,68 @@ def test_a_daily_forecast_well_wins_over_its_monthly_row() -> None:
         )
     assert block.wells == (daily_well,)
     assert dict(block.manifest) == {"pdp_forecast_wells": "1", "pdp_daily_wells": "1"}
+
+
+# --- review state -----------------------------------------------------------
+
+
+def test_excluded_wells_stay_out_of_the_block_and_the_manifest_says_so() -> None:
+    kept, out, signed = (_monthly_row(a) for a in ("4232912345", "4232912346", "4232912347"))
+    out.excluded = True
+    for raw in signed.streams.values():
+        raw["locked"] = True
+    signed.streams["oil"]["method"] = method.METHOD_MANUAL
+    hdrs = [(a, *_HDR[1:]) for a in ("4232912345", "4232912346", "4232912347")]
+    block = pdp_gpkg.assemble_block(_session([], [kept, out, signed], hdrs), _DEAL, {})  # type: ignore[arg-type]
+    assert [w.api10 for w in block.wells] == ["4232912345", "4232912347"]
+    m = dict(block.manifest)
+    assert m["pdp_monthly_wells"] == "2"
+    assert m["pdp_monthly_review_status"].startswith("1 of 2 wells signed off by the engineer; 1 ")
+    assert "1 forecast wells left out" in m["pdp_monthly_review_status"]
+
+
+def test_an_unreviewed_run_keeps_the_plain_review_status() -> None:
+    block = pdp_gpkg.assemble_block(_session([], [_monthly_row("4232912345")], [_HDR]), _DEAL, {})  # type: ignore[arg-type]
+    assert dict(block.manifest)["pdp_monthly_review_status"] == (
+        "machine forecast, not reviewed per well"
+    )
+
+
+def test_a_rerun_keeps_only_manual_and_locked_streams() -> None:
+    row = _monthly_row("4232912345")
+    assert monthly._kept(row) == {} and not monthly.well_signed(row)  # type: ignore[arg-type]
+    row.streams["oil"]["locked"] = True
+    row.streams["gas"] = method.manual_stream(
+        "gas", qi=300.0, di=0.3, b=1.0, df=0.08, anchor_month=date(2025, 12, 1)
+    ).to_json()
+    kept = monthly._kept(row)  # type: ignore[arg-type]
+    assert set(kept) == {"oil", "gas"} and kept["oil"].locked
+    assert kept["gas"].method == method.METHOD_MANUAL and not monthly.well_signed(row)  # type: ignore[arg-type]
+    assert monthly._kept(None) == {}
+
+
+def test_a_manual_curve_far_off_the_trailing_rate_is_flagged() -> None:
+    sf = method.manual_stream("oil", qi=1.0, di=0.3, b=1.0, df=0.08, anchor_month=date(2025, 1, 1))
+    off = method.with_tail(sf, _well(60))
+    assert off.tail_ratio is not None and off.tail_ratio > method.ANCHOR_HIGH
+    assert monthly.stream_flags(off) == ["manual_off_trailing"]
+    f = method.forecast_well(_well(60), as_of=date(2025, 12, 1), streams=("oil",))
+    assert isinstance(f, method.WellForecast)
+    assert monthly.stream_flags(f.streams["oil"]) == []
+
+
+def test_apply_writes_streams_remaining_and_stream_prefixed_flags() -> None:
+    f = method.forecast_well(_well(60), as_of=date(2025, 12, 1), streams=("oil", "gas"))
+    assert isinstance(f, method.WellForecast)
+    row = SimpleNamespace(streams=None, remaining=None, flags=None, status="skipped")
+    monthly._apply(row, f)  # type: ignore[arg-type]
+    assert row.status == "producing" and row.skip_reason is None
+    assert set(row.streams) == {"oil", "gas"} and row.remaining["oil"] > 0
+    monthly._apply(row, method.Skipped("why"))  # type: ignore[arg-type]
+    assert (row.status, row.skip_reason, row.streams, row.remaining) == ("skipped", "why", {}, {})
+
+
+def test_effective_decline_is_the_first_year_arps_drop() -> None:
+    assert monthly.effective_decline(1.6, 1.0) == pytest.approx(1 - 1 / 2.6)
+    assert monthly.effective_decline(0.2, 0.0) == pytest.approx(0.1813, abs=1e-4)
+    assert monthly.effective_decline(None, 1.0) is None

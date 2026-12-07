@@ -964,9 +964,7 @@ def _collect_novi_comparison(
             if r.vintage_date == prev_vintage and not r.is_latest
         ]
         for report_name in candidates:
-            s = fetch_intel_median_series_by_report(
-                wh, report_name, tuple(sorted(prev_ids))
-            )
+            s = fetch_intel_median_series_by_report(wh, report_name, tuple(sorted(prev_ids)))
             if s is not None and s.n_sticks > 0:
                 prev_series = s
                 break
@@ -1837,10 +1835,11 @@ def _assemble_dossier_zones(session: Session, deal: Deal) -> list[ZoneSummary]:
     # (probit dots) + wellstick for the support map, and the table fields
     # — operator, first prod, how the oil fit resolves for THIS curve
     # (override vs global, pinned params) and the dev_scenario passthrough.
-    well_rows = {
-        w.api10: w
-        for w in session.execute(select(Well).where(Well.api10.in_(api10s))).scalars()
-    } if api10s else {}
+    well_rows = (
+        {w.api10: w for w in session.execute(select(Well).where(Well.api10.in_(api10s))).scalars()}
+        if api10s
+        else {}
+    )
     cohorts: dict[uuid.UUID, list[CohortWell]] = {}
     for tc in curves.values():
         if tc.id in cohorts:
@@ -1878,7 +1877,9 @@ def _assemble_dossier_zones(session: Session, deal: Deal) -> list[ZoneSummary]:
                     oil_eur_per_ft=st.oil_eur_per_ft,
                     coords=parse_linestring_wkt(geo.get(st.api10, EMPTY_GEO)[wkt_idx]),
                     operator=wr.operator if wr else None,
-                    first_prod=wr.first_prod_date.isoformat()[:7] if wr and wr.first_prod_date else None,
+                    first_prod=wr.first_prod_date.isoformat()[:7]
+                    if wr and wr.first_prod_date
+                    else None,
                     fit_source=source,
                     fit_edited=edited,
                     pinned=pinned_params(note),
@@ -2030,7 +2031,9 @@ def curve_tables(session: Session, zones: list[ZoneSummary]) -> list[DossierCurv
                 type_curve_id=uuid.UUID(tc_id),
                 curve_name=zs[0].curve_name,
                 zones=[z.zone_name for z in zs],
-                rows=[list(r) for r in cohort_rows(zs[0].cohort, [s for z in zs for s in z.sticks])],
+                rows=[
+                    list(r) for r in cohort_rows(zs[0].cohort, [s for z in zs for s in z.sticks])
+                ],
                 funnel=funnel,
             )
         )
@@ -2699,6 +2702,9 @@ class BlueOxPdpStatus(BaseModel):
     n_monthly_wells: int = 0
     n_monthly_skipped: int = 0
     monthly_data_through: date | None = None
+    n_monthly_signed: int = 0
+    n_monthly_manual: int = 0
+    n_monthly_excluded: int = 0
 
 
 class BlueOxUnitsResponse(BaseModel):
@@ -2741,6 +2747,9 @@ def get_blueox_units(
         n_monthly_wells=ps.n_monthly_wells,
         n_monthly_skipped=ps.n_monthly_skipped,
         monthly_data_through=ps.monthly_data_through,
+        n_monthly_signed=ps.n_monthly_signed,
+        n_monthly_manual=ps.n_monthly_manual,
+        n_monthly_excluded=ps.n_monthly_excluded,
     )
     if not deal.blueox_config:
         return BlueOxUnitsResponse(land_package=status, pdp=pdp, units=[], zones=[], ready=False)
@@ -2792,9 +2801,7 @@ def get_blueox_units(
         and all(u.problem is None for u in units)
         and all(z.problem is None for z in zones)
     )
-    return BlueOxUnitsResponse(
-        land_package=status, pdp=pdp, units=units, zones=zones, ready=ready
-    )
+    return BlueOxUnitsResponse(land_package=status, pdp=pdp, units=units, zones=zones, ready=ready)
 
 
 @router.post("/{deal_id}/blueox-export.gpkg")
@@ -2868,7 +2875,6 @@ def export_deal_blueox_gpkg(
         media_type=GPKG_MEDIA_TYPE,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
-
 
 
 # ---------------------------------------------------------------------------

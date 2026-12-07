@@ -5,7 +5,12 @@ either a forecast (``status`` producing / shut_in / inactive, per-stream
 parameters in ``streams``) or a skip with its reason (``status`` =
 ``skipped``). Method: ``app/forecasting/pdp_monthly.py``. Like
 ``pdp_forecasts`` this is deliberately NOT the global ``forecasts``
-table, which feeds type-curve cohorts; a run replaces the deal's rows.
+table, which feeds type-curve cohorts.
+
+Review state (the PDP tab's monthly source): ``excluded`` keeps a well
+out of the drop; a stream's ``locked`` flag and engineer-set (``manual``)
+parameters live inside ``streams``. A re-run refits everything else and
+carries those three over.
 """
 
 from __future__ import annotations
@@ -14,7 +19,7 @@ import uuid
 from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import Date, DateTime, Float, ForeignKey, String, func
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, String, false, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -41,6 +46,10 @@ class PdpMonthlyForecast(Base):
     # Land's well_interests at run time (sums over the well's rows).
     nri: Mapped[float | None] = mapped_column(Float)
     wi: Mapped[float | None] = mapped_column(Float)
+    # Engineer's call: the well stays out of the drop (it is still refitted).
+    excluded: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

@@ -949,6 +949,7 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
                 PDP from public monthly data:{" "}
                 {pdp.n_monthly_wells + pdp.n_monthly_skipped > 0
                   ? `${pdp.n_monthly_wells} wells forecast, ${pdp.n_monthly_skipped} not forecast`
+                    + (pdp.n_monthly_excluded > 0 ? `, ${pdp.n_monthly_excluded} excluded` : "")
                     + (pdp.monthly_data_through ? ` · data through ${pdp.monthly_data_through.slice(0, 7)}` : "")
                   : `not run (${land.n_well_interest_wells ?? 0} wells in Land's well_interests)`}
               </span>{" "}
@@ -1039,8 +1040,11 @@ export function BlueOxDropModal({ deal, onClose }: Props) {
               )}
               {pdp.n_monthly_wells > 0 && (
                 <span className="muted">
-                  {" "}· {pdp.n_monthly_wells} from public monthly data (machine forecast, not
-                  reviewed per well)
+                  {" "}· {pdp.n_monthly_wells} from public monthly data (
+                  {pdp.n_monthly_signed + pdp.n_monthly_manual + pdp.n_monthly_excluded > 0
+                    ? `${pdp.n_monthly_signed} signed off, ${pdp.n_monthly_manual} with manual parameters, ${pdp.n_monthly_excluded} excluded — review them on the PDP tab`
+                    : "machine forecast, not reviewed per well — review them on the PDP tab"}
+                  )
                 </span>
               )}
             </label>

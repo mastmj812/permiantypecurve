@@ -98,6 +98,45 @@ export function PdpHelp({ onClose }: { onClose: () => void }) {
         </section>
 
         <section>
+          <h4>No data room · Source = Public monthly</h4>
+          <ol>
+            <li>
+              Store Land's package on the deal (Blue Ox drop screen), switch{" "}
+              <b>Source</b> to <b>Public monthly</b>, then{" "}
+              <b>Run monthly forecast</b>: every well in Land's well_interests,
+              fit on warehouse monthly production.
+            </li>
+            <li>
+              The black line is the from-peak fit (coloured dashes) scaled to
+              the reported volume of the trailing 6 months (blue band).{" "}
+              <b>anchor ×</b> is that scale factor; more than 30% either way is
+              flagged. Rates are calendar-day, so downtime is already in the
+              level.
+            </li>
+            <li>
+              The queue is ordered by <b>net oil rate</b> (largest first); the
+              filter narrows it to the top 100 or the flagged wells.
+            </li>
+            <li>
+              There is no fit window here. To override a stream open{" "}
+              <b>Manual…</b>; <i>anchor at last month</i> restates the current
+              curve at the last reported month (qi = today's rate, Di =
+              today's decline) so you can edit from there. Manual parameters
+              carry no anchor ratio.
+            </li>
+            <li>
+              <b>Exclude from drop</b> keeps a well out of the v2 package (Blue
+              Ox then does not value it). Manual parameters, locks and
+              exclusions survive a re-run.
+            </li>
+            <li>
+              These wells go out in the v2 package: Blue Ox drop screen →{" "}
+              <i>include PDP forecasts</i> → <b>Export drop .gpkg</b>.
+            </li>
+          </ol>
+        </section>
+
+        <section>
           <h4>3 · Send to Blue Ox</h4>
           <ol>
             <li>

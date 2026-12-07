@@ -10,6 +10,7 @@ import {
   PDP_METHOD_LABEL as METHOD_LABEL,
   STREAM_COLOR,
   effectiveFromNominal,
+  reanchor,
   type PdpPatch,
   type PdpRow,
   type PdpSeries,
@@ -34,6 +35,9 @@ interface Props {
   busy: boolean;
   chartWidth: number;
   onPatch: (stream: PdpStream, body: PdpPatch, label: string) => void;
+  // Public-monthly source: calendar-day rates, no fit window (a window
+  // would restart the fit clock) — the override is manual parameters.
+  monthly?: boolean;
 }
 
 export function PdpStreamPanel({
@@ -42,6 +46,7 @@ export function PdpStreamPanel({
   busy,
   chartWidth,
   onPatch,
+  monthly = false,
 }: Props) {
   const stream = row.stream;
   const locked = row.locked;
@@ -69,6 +74,19 @@ export function PdpStreamPanel({
   );
   const donors = row.diagnostics.donors;
   const unit = stream === "gas" ? "MMcf" : "Mbbl";
+  const rateUnit = stream === "gas" ? "Mcf/d" : "bbl/d";
+  const yearsToThrough =
+    (Date.parse(row.data_through) - Date.parse(row.anchor_date)) /
+    (365.25 * 86_400_000);
+  // Same curve restated at the last reported month: the natural starting
+  // point for editing an old well (qi = today's model rate, Di = today's).
+  const anchorAtThrough = () => {
+    const r = reanchor(row.qi, row.Di, row.b, yearsToThrough);
+    setQi(r.qi.toFixed(1));
+    setDi(r.Di.toFixed(3));
+    setB(row.b.toFixed(3));
+    setAnchor(row.data_through);
+  };
 
   return (
     <section className={`pdp-stream ${locked ? "pdp-stream-locked" : ""}`}>
@@ -82,8 +100,23 @@ export function PdpStreamPanel({
           Di {row.Di.toFixed(2)}/yr (
           {pct(row.diagnostics.anchor_effective_decline)} eff) · b{" "}
           {row.b.toFixed(2)} · fwd{" "}
-          {pct(row.diagnostics.forward_effective_decline)} · tail{" "}
-          {row.tail_ratio?.toFixed(2) ?? "—"} · rem{" "}
+          {pct(row.diagnostics.forward_effective_decline)} ·{" "}
+          {monthly && row.anchor_ratio != null ? (
+            <span title="reported volume over the trailing 6 months ÷ the from-peak fit's volume; the forecast is the fit times this">
+              anchor ×{row.anchor_ratio.toFixed(2)}
+            </span>
+          ) : (
+            <span title={monthly ? "reported ÷ model volume over the trailing 6 months" : undefined}>
+              tail {row.tail_ratio?.toFixed(2) ?? "—"}
+            </span>
+          )}
+          {monthly && row.trailing_rate != null && (
+            <>
+              {" "}
+              · last 6 mo {row.trailing_rate.toFixed(0)} {rateUnit}
+            </>
+          )}{" "}
+          · rem{" "}
           <strong>{kvol(row.remaining)}</strong> {unit} · EUR {kvol(row.eur)}
         </span>
         <button
@@ -126,7 +159,9 @@ export function PdpStreamPanel({
           series={series}
           width={chartWidth}
           height={210}
-          onPickDate={locked ? undefined : (iso) => setFitStart(iso)}
+          onPickDate={
+            locked || monthly ? undefined : (iso) => setFitStart(iso)
+          }
         />
       ) : (
         <div className="pdp-chart-placeholder muted">loading chart…</div>
@@ -173,29 +208,35 @@ export function PdpStreamPanel({
       )}
 
       <fieldset className="pdp-stream-edit" disabled={busy || locked}>
-        <input
-          type="date"
-          value={fitStart}
-          onChange={(e) => setFitStart(e.target.value)}
-          title="fit-window start"
-        />
-        <button
-          type="button"
-          className="tb-btn"
-          disabled={!fitStart}
-          onClick={() =>
-            onPatch(stream, { fit_start_date: fitStart }, "refitting")
-          }
-        >
-          Refit from date
-        </button>
+        {!monthly && (
+          <>
+            <input
+              type="date"
+              value={fitStart}
+              onChange={(e) => setFitStart(e.target.value)}
+              title="fit-window start"
+            />
+            <button
+              type="button"
+              className="tb-btn"
+              disabled={!fitStart}
+              onClick={() =>
+                onPatch(stream, { fit_start_date: fitStart }, "refitting")
+              }
+            >
+              Refit from date
+            </button>
+          </>
+        )}
         <button
           type="button"
           className="tb-btn"
           disabled={
-            row.method === "transfer_now" ||
-            row.method === "shut_in" ||
-            (!row.fit_start_date && row.method !== "manual")
+            monthly
+              ? row.method !== "manual"
+              : row.method === "transfer_now" ||
+                row.method === "shut_in" ||
+                (!row.fit_start_date && row.method !== "manual")
           }
           onClick={() =>
             onPatch(stream, { clear_fit_start: true }, "reverting")
@@ -206,7 +247,24 @@ export function PdpStreamPanel({
         </button>
         <details className="pdp-manual">
           <summary>Manual…</summary>
-          <label>
+          {monthly && (
+            <button
+              type="button"
+              className="link-btn"
+              disabled={!(row.qi > 0) || yearsToThrough <= 0}
+              onClick={anchorAtThrough}
+              title="restate the current curve at the last reported month (same curve): qi becomes today's model rate and Di today's decline — then edit"
+            >
+              anchor at last month
+            </button>
+          )}
+          <label
+            title={
+              monthly
+                ? "calendar-day rate at the anchor month (no anchor ratio is applied to manual parameters)"
+                : undefined
+            }
+          >
             qi{" "}
             <input
               className="tweak-input"

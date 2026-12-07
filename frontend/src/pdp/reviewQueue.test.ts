@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import type { PdpRow, PdpStream } from "../api/pdp";
+import { reanchor, type PdpRow, type PdpStream } from "../api/pdp";
 import {
+  cleanMonthly,
   cleanUnsigned,
+  filterMonthly,
   groupWells,
   nextUnsigned,
+  orderMonthlyQueue,
   orderQueue,
   stepQueue,
   wellStatus,
@@ -107,5 +110,44 @@ describe("PDP review queue", () => {
       "Lowe 61H",
       "Lowe 63H",
     ]);
+  });
+});
+
+describe("monthly queue", () => {
+  const q = () =>
+    orderMonthlyQueue(
+      groupWells([
+        row("1", "small", "oil", { net_oil_rate: 0.1 }),
+        row("2", "big", "oil", { net_oil_rate: 9, review_flags: ["anchor_low"] }),
+        row("3", "signed big", "oil", { net_oil_rate: 20, locked: true }),
+        row("4", "excluded", "oil", { net_oil_rate: 50, excluded: true }),
+        row("5", "mid", "oil", { net_oil_rate: 3, review_flags: ["di_at_bound"] }),
+      ]),
+    );
+
+  it("orders open wells by net oil rate, then signed, then excluded", () => {
+    expect(q().map((w) => w.api10)).toEqual(["2", "5", "1", "3", "4"]);
+  });
+
+  it("bulk-accepts only open wells with no flag at all", () => {
+    expect(cleanMonthly(q()).map((w) => w.api10)).toEqual(["1"]);
+  });
+
+  it("filters without reordering", () => {
+    expect(filterMonthly(q(), "flagged").map((w) => w.api10)).toEqual(["2", "5"]);
+    expect(filterMonthly(q(), "open").map((w) => w.api10)).toEqual(["2", "5", "1"]);
+    expect(filterMonthly(q(), "top100")).toHaveLength(4); // excluded is out
+    expect(filterMonthly(q(), "all")).toHaveLength(5);
+  });
+});
+
+describe("reanchor", () => {
+  it("restates the same hyperbolic at a later origin", () => {
+    const { qi, Di } = reanchor(1000, 2, 1, 3); // 1 + b Di t = 7
+    expect(qi).toBeCloseTo(1000 / 7, 6);
+    expect(Di).toBeCloseTo(2 / 7, 6);
+    // rate one year past the new origin matches the original at year 4
+    expect(qi / (1 + Di)).toBeCloseTo(1000 / 9, 6);
+    expect(reanchor(100, 0.5, 0, 2).qi).toBeCloseTo(100 * Math.exp(-1), 6);
   });
 });
