@@ -73,8 +73,10 @@ MONTHLY_VOLUME_BASIS = (
     "monthly integrals through first production + 50 yr (raw technical, no economic limit)"
 )
 MONTHLY_WATER_BASIS = (
-    "forecast only where water is measured; Texas wells carry vendor-allocated water and have "
-    "NULL water"
+    "forecast on the reported monthly water of every well that has it, by the same method as oil "
+    "and gas. Reported water is not always a meter: most Texas public water is a vendor "
+    "calculation (a fixed ratio to another stream), so on those wells the volume is of the right "
+    "order but its month-to-month shape is not measured"
 )
 _STATE_BY_API_PREFIX = {"42": "TX", "30": "NM"}
 
@@ -382,7 +384,7 @@ def _monthly_wells(
         ),
         ("pdp_monthly_method", MONTHLY_METHOD),
         ("pdp_monthly_volume_basis", MONTHLY_VOLUME_BASIS),
-        ("pdp_monthly_water_basis", MONTHLY_WATER_BASIS),
+        ("pdp_monthly_water_basis", _monthly_water_basis(session, rows)),
         (
             "pdp_monthly_data_through",
             max(r.data_through for r in rows if r.data_through).strftime("%Y-%m"),
@@ -395,6 +397,37 @@ def _monthly_wells(
         ("pdp_monthly_review_status", _monthly_review_status(rows, len(forecast) - len(rows))),
     ]
     return wells, manifest
+
+
+def _monthly_water_basis(session: Session, rows: list[PdpMonthlyForecast]) -> str:
+    """The basis text plus how many written wells fall in each water class."""
+
+    def has_water(r: PdpMonthlyForecast) -> bool:
+        raw = (r.streams or {}).get("water")
+        return raw is not None and monthly_method.StreamForecast.from_json(raw).forecasts
+
+    with_water = [r.api10 for r in rows if has_water(r)]
+    sources = (
+        {
+            r[0]: r[1]
+            for r in session.execute(
+                select(Well.api10, Well.water_source).where(Well.api10.in_(with_water))
+            ).all()
+        }
+        if with_water
+        else {}
+    )
+    counts: dict[str, int] = {}
+    for a in with_water:
+        key = str(sources.get(a) or "unclassified")
+        counts[key] = counts.get(key, 0) + 1
+    order = ("measured", "calculated", "indeterminate", "insufficient", "unclassified")
+    split = ", ".join(f"{counts[k]} {k}" for k in order if counts.get(k))
+    return (
+        f"{MONTHLY_WATER_BASIS}. Wells with a water forecast: {len(with_water)} of {len(rows)}"
+        f"{f' ({split})' if split else ''}; the other {len(rows) - len(with_water)} have NULL water "
+        "(no reported water, or none in the trailing months)"
+    )
 
 
 def _monthly_review_status(rows: list[PdpMonthlyForecast], n_excluded: int) -> str:

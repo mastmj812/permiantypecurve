@@ -114,6 +114,12 @@ export function PdpHelp({ onClose }: { onClose: () => void }) {
               level.
             </li>
             <li>
+              Water is forecast on every well that reports it. A water panel
+              marked <i>vendor-calculated water</i> (most Texas wells) is a
+              volume of the right order, not a metered stream — do not judge
+              its fit like a measured one.
+            </li>
+            <li>
               The queue is ordered by <b>net oil rate</b> (largest first); the
               filter narrows it to the top 100, the oil-flagged wells, or wells
               with a flag on any stream.

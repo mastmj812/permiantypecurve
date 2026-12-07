@@ -59,8 +59,9 @@ def test_land_well_interests_sum_per_well(tmp_path: Path) -> None:
     assert read_well_interests(empty.read_bytes()) == {}
 
 
-def test_texas_wells_get_no_water() -> None:
-    assert monthly.allowed_streams("4232912345") == ("oil", "gas")
+def test_texas_wells_get_water_like_any_other() -> None:
+    # revised 2026-12-07: a calculated water stream beats a missing one downstream
+    assert monthly.allowed_streams("4232912345") == ("oil", "gas", "water")
     assert monthly.allowed_streams("3001540936") == ("oil", "gas", "water")
 
 
@@ -295,7 +296,10 @@ def test_young_wells_and_missing_streams_get_settable_placeholder_rows() -> None
     young, duc = _skipped("3001512345", method.SKIP_SHORT), _skipped("3001599999", monthly.SKIP_DUC)
     full = _monthly_row("3001500001")  # oil + gas forecast, water produced but not forecast
     full.remaining, full.flags, full.nri, full.wi = {"oil": 1.0, "gas": 1.0}, [], 0.01, 0.0
-    names = [(a, f"W{a[-1]}", "Op", "BS2_S") for a in ("3001512345", "3001500001")]
+    names = [
+        ("3001512345", "W5", "Op", "BS2_S", "measured"),
+        ("3001500001", "W1", "Op", "BS2_S", "calculated"),
+    ]
     cums = [("3001512345", 5e4, 9e4, 0.0), ("3001500001", 3e5, 9e5, 6e5)]
     frames = {"3001512345": _well(8), "3001500001": _well(60)}
     with patch.object(monthly, "_monthly_frames", return_value=frames):
@@ -316,7 +320,9 @@ def test_young_wells_and_missing_streams_get_settable_placeholder_rows() -> None
     # a forecast well keeps its rows and gains a placeholder for the stream it lacks
     assert by[("3001500001", "oil")]["method"] == "monthly_fit"
     assert by[("3001500001", "water")]["method"] == "none"
-    # Texas water is a vendor allocation: never offered
+    assert by[("3001500001", "oil")]["water_source"] == "calculated"
+    assert by[("3001512345", "oil")]["water_source"] == "measured"
+    # permits / DUCs stay off the screen; a young producer is settable
     assert monthly.manual_eligible(young) and not monthly.manual_eligible(duc)  # type: ignore[arg-type]
 
 
@@ -387,3 +393,33 @@ def test_offset_suggestion_borrows_di_and_b_and_stores_nothing() -> None:
         "oil", qi=got["qi"], di=2.0, b=got["b"], df=0.08, anchor_month=date(2021, 1, 1), basis=b
     )
     assert method.StreamForecast.from_json(sf.to_json()).basis == b
+
+
+def test_manifest_water_basis_counts_measured_against_calculated_wells() -> None:
+    f = method.forecast_well(_well(60), as_of=date(2025, 12, 1))  # oil, gas AND water
+    assert isinstance(f, method.WellForecast) and f.streams["water"].forecasts
+    tx, nm, dry = (_monthly_row(a) for a in ("4232912345", "3001512345", "4232912399"))
+    for r in (tx, nm):
+        r.streams = {s: sf.to_json() for s, sf in f.streams.items()}
+    session = MagicMock()
+    session.execute.return_value.all.return_value = [
+        ("4232912345", "calculated"),
+        ("3001512345", "measured"),
+    ]
+    text = pdp_gpkg._monthly_water_basis(session, [tx, nm, dry])  # type: ignore[list-item]
+    assert "every well that has it" in text and "vendor calculation" in text
+    assert "Wells with a water forecast: 2 of 3 (1 measured, 1 calculated)" in text
+    assert "the other 1 have NULL water" in text
+    # nothing with water: no query, no split
+    none = pdp_gpkg._monthly_water_basis(MagicMock(), [dry])  # type: ignore[list-item]
+    assert "Wells with a water forecast: 0 of 1;" in none
+
+
+def test_a_texas_well_with_water_writes_its_water_volumes() -> None:
+    f = method.forecast_well(_well(60), as_of=date(2025, 12, 1))
+    assert isinstance(f, method.WellForecast)
+    row = _monthly_row("4232912345")
+    row.streams = {s: sf.to_json() for s, sf in f.streams.items()}
+    block = pdp_gpkg.assemble_block(_session([], [row], [_HDR]), _DEAL, {})  # type: ignore[arg-type]
+    (w,) = block.wells
+    assert w.state == "TX" and w.water_bbl is not None and w.water_bbl[0] > w.water_bbl[24] > 0

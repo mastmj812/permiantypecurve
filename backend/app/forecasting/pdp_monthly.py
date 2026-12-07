@@ -389,7 +389,7 @@ def forecast_well(
     coalesced (``boxfit.well.prepare_monthly``), one row per reported
     month. ``as_of`` — the portfolio's latest reported month (decides
     ``inactive``). ``streams`` — which streams may be forecast (the
-    caller leaves water out where it is a vendor allocation). ``keep``
+    caller may narrow them; the deal run asks for all three). ``keep``
     — streams the engineer set by hand or locked: used as they are,
     never refitted.
     """

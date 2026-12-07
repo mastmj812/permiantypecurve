@@ -6,10 +6,15 @@ each well's monthly production from anduin's own tables, runs it, and
 replaces the deal's rows in ``pdp_monthly_forecasts``. Every interest
 well ends up with a row: a forecast, or a skip with its reason.
 
-Decisions of record (Michael, 2026-12-05):
+Decisions of record (Michael):
 
-* Water is forecast only where it is measured: Texas wells (api ``42``)
-  carry vendor-allocated water and get none.
+* Water is forecast for EVERY well that reports it (revised 2026-12-07).
+  Most Texas public water is a vendor calculation, not a meter, but a
+  missing water stream reads as zero disposal cost downstream — a
+  calculated volume of the right order beats none. The stream is
+  LABELLED instead: ``wells.water_source`` rides on every review row
+  and the drop's manifest counts measured against calculated wells.
+  (2026-12-05 to 12-07 Texas wells got no water at all.)
 * DUCs are skipped (a DUC needs a curve, not a decline) and so are
   wells outside the two basins the receiver accepts.
 
@@ -44,7 +49,6 @@ STATUS_SKIPPED = "skipped"
 SKIP_NOT_IN_WELLS = "not in the wells table"
 SKIP_DUC = "DUC: needs a curve, not a decline"
 SKIP_PLUGGED = "plugged and abandoned"
-VENDOR_WATER_API_PREFIX = "42"  # Texas
 
 
 class PdpMonthlyError(ValueError):
@@ -79,7 +83,9 @@ def _monthly_frames(session: Session, api10s: list[str]) -> dict[str, pd.DataFra
 
 
 def allowed_streams(api10: str) -> tuple[str, ...]:
-    return ("oil", "gas") if api10.startswith(VENDOR_WATER_API_PREFIX) else method.STREAMS
+    """Streams a well may be forecast on: all three, in every state. (Texas
+    water was left out until 2026-12-07; see the module docstring.)"""
+    return method.STREAMS
 
 
 def _kept(row: PdpMonthlyForecast | None) -> dict[str, method.StreamForecast]:
@@ -418,9 +424,9 @@ def stream_rows(session: Session, deal: Deal) -> list[dict[str, Any]]:
     names = {
         w[0]: w
         for w in session.execute(
-            select(Well.api10, Well.name, Well.operator, Well.formation_blueox).where(
-                Well.api10.in_(api10s)
-            )
+            select(
+                Well.api10, Well.name, Well.operator, Well.formation_blueox, Well.water_source
+            ).where(Well.api10.in_(api10s))
         ).all()
     }
     cums = {
@@ -466,6 +472,9 @@ def stream_rows(session: Session, deal: Deal) -> list[dict[str, Any]]:
             "well_name": hdr[1] if hdr else None,
             "operator": hdr[2] if hdr else None,
             "formation_blueox": hdr[3] if hdr else None,
+            # measured | calculated | indeterminate | insufficient | None —
+            # how far the WATER stream's reported volumes can be trusted
+            "water_source": hdr[4] if hdr else None,
             "data_through": dt.isoformat(),
             "well_status": r.status,
             "skip_reason": r.skip_reason,
@@ -557,6 +566,7 @@ def stream_rows(session: Session, deal: Deal) -> list[dict[str, Any]]:
                     if sf.method == method.METHOD_ANCHORED
                     else None,
                     "trailing_rate": sf.trailing_rate,
+                    "water_source": hdr[4] if hdr else None,
                     "well_status": r.status,
                     "skip_reason": None,
                     "well_flags": [f for f in (r.flags or []) if ":" not in f],
@@ -686,7 +696,7 @@ def set_manual(
     replaced machine fit is kept under ``previous`` (one level)."""
     row = _row(session, deal, api10)
     if stream not in allowed_streams(api10):
-        raise PdpMonthlyError(f"{api10}: {stream} is vendor-allocated here and is not forecast")
+        raise PdpMonthlyError(f"{api10}: {stream} is not a forecast stream")
     keep = _kept(row)
     old_raw = (row.streams or {}).get(stream)
     old = method.StreamForecast.from_json(old_raw) if old_raw else None
@@ -793,7 +803,7 @@ def suggest_manual(session: Session, deal: Deal, api10: str, stream: str) -> dic
 
     _row(session, deal, api10)
     if stream not in allowed_streams(api10):
-        raise PdpMonthlyError(f"{api10}: {stream} is vendor-allocated here and is not forecast")
+        raise PdpMonthlyError(f"{api10}: {stream} is not a forecast stream")
     hdr = _headers(session, [api10]).get(api10)
     frame = _monthly_frames(session, [api10]).get(api10)
     if hdr is None or frame is None or frame.empty:

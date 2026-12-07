@@ -99,6 +99,22 @@ export function PdpStreamPanel({
   const donors = row.diagnostics.donors;
   const unit = stream === "gas" ? "MMcf" : "Mbbl";
   const rateUnit = stream === "gas" ? "Mcf/d" : "bbl/d";
+  // Monthly source: say so when the reported water is not a meter. Not a
+  // review flag — there is nothing to fix, only something to know.
+  const waterNote =
+    monthly && stream === "water" && row.water_source !== "measured"
+      ? row.water_source === "calculated"
+        ? {
+            label: "vendor-calculated water",
+            title:
+              "This well's reported water is a vendor calculation (a fixed ratio to another stream), not a meter. The volume is of the right order for disposal cost; its month-to-month shape is not measured, so do not judge the fit like a measured stream.",
+          }
+        : {
+            label: `water source: ${row.water_source ?? "unclassified"}`,
+            title:
+              "The warehouse could not classify this well's reported water as measured or calculated.",
+          }
+      : null;
   const yearsToThrough =
     (Date.parse(row.data_through) - Date.parse(row.anchor_date)) /
     (365.25 * 86_400_000);
@@ -211,6 +227,13 @@ export function PdpStreamPanel({
         </button>
       </header>
 
+      {waterNote && (
+        <div className="chip-row">
+          <span className="badge badge-muted" title={waterNote.title}>
+            {waterNote.label}
+          </span>
+        </div>
+      )}
       {(flags.length > 0 || row.diagnostics.at_bound) && (
         <div className="chip-row">
           {flags.map((f) => (

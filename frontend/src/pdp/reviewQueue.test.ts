@@ -11,6 +11,7 @@ import {
   orderQueue,
   stepQueue,
   unforecast,
+  wellFlags,
   wellStatus,
 } from "./reviewQueue";
 
@@ -179,6 +180,29 @@ describe("wells with no forecast (monthly)", () => {
     expect(filterMonthly(q(), "unforecast").map((w) => w.api10)).toEqual(["1"]);
     expect(filterMonthly(q(), "top100").map((w) => w.api10)).toEqual(["2", "3"]);
     expect(cleanMonthly(q()).map((w) => w.api10)).toEqual(["2"]);
+  });
+});
+
+describe("calculated water (monthly)", () => {
+  it("does not flag the well or hold it out of the bulk accept", () => {
+    const water = (api: string, src: string) =>
+      row(api, `w${api}`, "water", {
+        source: "monthly",
+        water_source: src,
+        review_flags: ["anchor_high"],
+      });
+    const q = orderMonthlyQueue(
+      groupWells([
+        row("1", "w1", "oil", { source: "monthly", net_oil_rate: 2 }),
+        water("1", "calculated"),
+        row("2", "w2", "oil", { source: "monthly", net_oil_rate: 1 }),
+        water("2", "measured"),
+      ]),
+    );
+    expect(wellFlags(q[0]!)).toEqual([]);
+    expect(wellFlags(q[1]!)).toEqual(["anchor_high"]);
+    expect(cleanMonthly(q).map((w) => w.api10)).toEqual(["1"]);
+    expect(filterMonthly(q, "flagged").map((w) => w.api10)).toEqual(["2"]);
   });
 });
 
