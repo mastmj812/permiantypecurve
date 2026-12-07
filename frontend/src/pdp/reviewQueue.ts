@@ -130,7 +130,12 @@ export function cleanMonthly(queue: QueueWell[]): QueueWell[] {
   );
 }
 
-export type MonthlyFilter = "all" | "top100" | "flagged" | "open";
+export type MonthlyFilter =
+  | "all"
+  | "top100"
+  | "oilFlagged"
+  | "flagged"
+  | "open";
 
 /** ``queue`` must already be in monthly order. top100 = by net oil rate
  *  among wells still in the drop. */
@@ -140,6 +145,10 @@ export function filterMonthly(
 ): QueueWell[] {
   if (filter === "all") return queue;
   if (filter === "flagged") return queue.filter((w) => wellFlags(w).length > 0);
+  // Oil carries the value: a flag on gas or water alone (most wells have
+  // one) is not a reason to open the well first.
+  if (filter === "oilFlagged")
+    return queue.filter((w) => (w.byStream.oil?.review_flags.length ?? 0) > 0);
   if (filter === "open") return queue.filter((w) => monthlyRank(w) === 0);
   const top = new Set(
     [...queue]

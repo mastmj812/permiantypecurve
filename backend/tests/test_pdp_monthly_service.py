@@ -236,3 +236,23 @@ def test_effective_decline_is_the_first_year_arps_drop() -> None:
     assert monthly.effective_decline(1.6, 1.0) == pytest.approx(1 - 1 / 2.6)
     assert monthly.effective_decline(0.2, 0.0) == pytest.approx(0.1813, abs=1e-4)
     assert monthly.effective_decline(None, 1.0) is None
+
+
+def test_chart_draws_a_machine_fit_from_the_trailing_window_and_a_manual_from_its_anchor() -> None:
+    frame = _well(60)  # Jan 2021 .. Dec 2025
+    row = _monthly_row("4232912345")
+    with (
+        patch.object(monthly, "_row", return_value=row),
+        patch.object(monthly, "_monthly_frames", return_value={"4232912345": frame}),
+    ):
+        fit = monthly.stream_series(MagicMock(), _DEAL, "4232912345", "oil", 5.0)  # type: ignore[arg-type]
+        row.streams["oil"] = method.manual_stream(
+            "oil", qi=50.0, di=0.2, b=1.0, df=0.08, anchor_month=date(2024, 1, 1)
+        ).to_json()
+        manual = monthly.stream_series(MagicMock(), _DEAL, "4232912345", "oil", 5.0)  # type: ignore[arg-type]
+    assert fit["window"] == {"start": "2025-07-01", "end": "2025-12-01"}
+    # scaled model: the 6 window months + 60 forecast months; unscaled fit: the whole history
+    assert fit["model"][0]["d"] == "2025-07-01" and len(fit["model"]) == 66
+    assert fit["fit"][0]["d"] == "2021-01-01" and len(fit["fit"]) == 60
+    assert manual["model"][0]["d"] == "2024-01-01" and manual["fit"] == []
+    assert manual["model"][0]["q"] == pytest.approx(50.0, rel=0.02)

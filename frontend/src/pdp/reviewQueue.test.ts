@@ -135,6 +135,15 @@ describe("monthly queue", () => {
 
   it("filters without reordering", () => {
     expect(filterMonthly(q(), "flagged").map((w) => w.api10)).toEqual(["2", "5"]);
+    const gasOnly = orderMonthlyQueue(
+      groupWells([
+        row("6", "gas flag", "oil", { net_oil_rate: 4 }),
+        row("6", "gas flag", "gas", { review_flags: ["anchor_high"] }),
+        row("7", "oil flag", "oil", { net_oil_rate: 2, review_flags: ["anchor_low"] }),
+      ]),
+    );
+    expect(filterMonthly(gasOnly, "flagged").map((w) => w.api10)).toEqual(["6", "7"]);
+    expect(filterMonthly(gasOnly, "oilFlagged").map((w) => w.api10)).toEqual(["7"]);
     expect(filterMonthly(q(), "open").map((w) => w.api10)).toEqual(["2", "5", "1"]);
     expect(filterMonthly(q(), "top100")).toHaveLength(4); // excluded is out
     expect(filterMonthly(q(), "all")).toHaveLength(5);

@@ -17,7 +17,8 @@
 //
 // Monthly source (series.basis = "calday"): the dots are reported
 // calendar-day rates per month, the black line is the forecast model
-// (the fit x its anchor ratio, or the manual curve), and two extras show
+// (the fit x its anchor ratio from the trailing window on, or the manual
+// curve from its anchor), and two extras show
 // how the level was set:
 //   * coloured dashes  the unscaled from-peak fit
 //   * blue band        the trailing months the fit was scaled to
