@@ -11,7 +11,10 @@ export type PdpMethod =
   | "transfer_now"
   | "manual"
   | "shut_in"
-  | "monthly_fit";
+  | "monthly_fit"
+  // monthly source: the stream produces and has no forecast yet (a well
+  // too young to fit, or a stream still at its peak) — set it by hand
+  | "none";
 // Where a deal's PDP forecasts come from: the seller's daily data room,
 // or public monthly production (deals with no data room).
 export type PdpSource = "daily" | "monthly";
@@ -119,6 +122,8 @@ export interface PdpRow {
   anchor_ratio?: number | null;
   trailing_rate?: number | null;
   well_status?: string;
+  // why the method did not forecast the well (well_status "skipped")
+  skip_reason?: string | null;
   well_flags?: string[];
   nri?: number | null;
   wi?: number | null;
@@ -388,6 +393,8 @@ export const PDP_FLAG_TEXT: Record<string, string> = {
   no_recent_volume: "No volume on this stream in the trailing 6 months",
   manual_off_trailing:
     "Manual curve vs trailing 6 months outside ±30%",
+  not_forecast:
+    "No forecast on this stream — it is not in the drop until you set manual parameters",
 };
 
 export const PDP_METHOD_LABEL: Record<string, string> = {
@@ -396,6 +403,7 @@ export const PDP_METHOD_LABEL: Record<string, string> = {
   manual: "manual",
   shut_in: "shut-in",
   monthly_fit: "monthly fit",
+  none: "not forecast",
 };
 
 export const PDP_FLAG_SHORT: Record<string, string> = {
@@ -409,6 +417,7 @@ export const PDP_FLAG_SHORT: Record<string, string> = {
   di_at_bound: "Di bound",
   no_recent_volume: "no volume",
   manual_off_trailing: "off trailing",
+  not_forecast: "no forecast",
 };
 
 // ---------------- monthly source (public monthly production) ----------------

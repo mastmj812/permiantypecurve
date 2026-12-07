@@ -50,16 +50,23 @@ export function PdpStreamPanel({
 }: Props) {
   const stream = row.stream;
   const locked = row.locked;
+  // Monthly source: the stream produces and has no forecast yet — the
+  // panel is the chart of reported rates plus the manual form.
+  const none = row.method === "none";
   const [fitStart, setFitStart] = useState(row.fit_start_date ?? "");
-  const [qi, setQi] = useState(row.qi.toFixed(1));
-  const [di, setDi] = useState(row.Di.toFixed(3));
+  const [qi, setQi] = useState(
+    row.method === "none" ? "" : row.qi.toFixed(1),
+  );
+  const [di, setDi] = useState(
+    row.method === "none" ? "" : row.Di.toFixed(3),
+  );
   const [b, setB] = useState(row.b.toFixed(3));
   const [anchor, setAnchor] = useState(row.anchor_date);
 
   useEffect(() => {
     setFitStart(row.fit_start_date ?? "");
-    setQi(row.qi.toFixed(1));
-    setDi(row.Di.toFixed(3));
+    setQi(row.method === "none" ? "" : row.qi.toFixed(1));
+    setDi(row.method === "none" ? "" : row.Di.toFixed(3));
     setB(row.b.toFixed(3));
     setAnchor(row.anchor_date);
   }, [row]);
@@ -80,6 +87,13 @@ export function PdpStreamPanel({
     (365.25 * 86_400_000);
   // Same curve restated at the last reported month: the natural starting
   // point for editing an old well (qi = today's model rate, Di = today's).
+  // No forecast yet: start from what the well is doing now. Di is the
+  // engineer's call — there is no fit to take it from.
+  const startFromTrailing = () => {
+    setQi((row.trailing_rate ?? 0).toFixed(1));
+    setB("1.000");
+    setAnchor(row.data_through);
+  };
   const anchorAtThrough = () => {
     const r = reanchor(row.qi, row.Di, row.b, yearsToThrough);
     setQi(r.qi.toFixed(1));
@@ -96,7 +110,20 @@ export function PdpStreamPanel({
         <span className="badge badge-muted">
           {METHOD_LABEL[row.method] ?? row.method}
         </span>
-        <span className="pdp-stream-stats">
+        {none && (
+          <span className="pdp-stream-stats">
+            no forecast
+            {row.trailing_rate != null
+              ? ` · last 6 mo ${row.trailing_rate.toFixed(0)} ${rateUnit}`
+              : ""}{" "}
+            · cum {kvol(row.cum_to_date)} {unit} — set <b>Manual…</b>{" "}
+            parameters to put this stream in the drop
+          </span>
+        )}
+        <span
+          className="pdp-stream-stats"
+          style={none ? { display: "none" } : undefined}
+        >
           Di {row.Di.toFixed(2)}/yr (
           {pct(row.diagnostics.anchor_effective_decline)} eff) · b{" "}
           {row.b.toFixed(2)} · fwd{" "}
@@ -123,6 +150,7 @@ export function PdpStreamPanel({
           type="button"
           className={locked ? "tb-btn tb-active" : "tb-btn"}
           disabled={busy}
+          style={none ? { display: "none" } : undefined}
           onClick={() =>
             onPatch(
               stream,
@@ -245,9 +273,20 @@ export function PdpStreamPanel({
         >
           Revert to auto
         </button>
-        <details className="pdp-manual">
+        <details className="pdp-manual" open={none ? true : undefined}>
           <summary>Manual…</summary>
-          {monthly && (
+          {none && (
+            <button
+              type="button"
+              className="link-btn"
+              disabled={!((row.trailing_rate ?? 0) > 0)}
+              onClick={startFromTrailing}
+              title="qi = the reported calendar-day rate of the last 6 months, anchored at the last reported month, b = 1. Di is yours to set: there is no fit to take it from."
+            >
+              start from the last 6 months
+            </button>
+          )}
+          {monthly && !none && (
             <button
               type="button"
               className="link-btn"
@@ -302,6 +341,7 @@ export function PdpStreamPanel({
             className="tb-btn"
             disabled={
               ![qi, di, b].every((v) => Number.isFinite(parseFloat(v))) ||
+              !(parseFloat(qi) > 0 && parseFloat(di) > 0) ||
               !anchor
             }
             onClick={() =>
