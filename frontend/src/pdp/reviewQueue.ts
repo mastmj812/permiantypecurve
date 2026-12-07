@@ -15,6 +15,9 @@ export interface QueueWell {
   name: string;
   bench: string | null;
   byStream: Partial<Record<PdpStream, PdpRow>>;
+  // monthly source: net oil rate (bbl/d) and the engineer's exclusion
+  net?: number;
+  excluded?: boolean;
 }
 
 export type WellStatus = "signed" | "partial" | "open";
@@ -27,6 +30,8 @@ export function groupWells(rows: PdpRow[]): QueueWell[] {
       name: r.well_name ?? r.api10,
       bench: r.formation_blueox,
       byStream: {},
+      net: r.net_oil_rate,
+      excluded: r.excluded,
     };
     g.byStream[r.stream] = r;
     by.set(r.api10, g);
@@ -97,4 +102,51 @@ export function stepQueue(
 /** Unsigned wells with no flag beyond at_bound — the bulk-accept set. */
 export function cleanUnsigned(queue: QueueWell[]): QueueWell[] {
   return queue.filter((w) => wellRank(w) === 2);
+}
+
+// ---- monthly source -------------------------------------------------------
+// Hundreds of small-interest wells: the order is VALUE, not flags — the
+// largest net oil rate first (the top 100 carry most of a deal). Signed
+// wells drop below the open ones, excluded wells to the very bottom.
+
+export function monthlyRank(w: QueueWell): number {
+  if (w.excluded) return 2;
+  return wellStatus(w) === "signed" ? 1 : 0;
+}
+
+export function orderMonthlyQueue(wells: QueueWell[]): QueueWell[] {
+  return [...wells].sort(
+    (a, b) =>
+      monthlyRank(a) - monthlyRank(b) ||
+      (b.net ?? 0) - (a.net ?? 0) ||
+      a.name.localeCompare(b.name),
+  );
+}
+
+/** Unsigned, not excluded, no review flag at all — the bulk-accept set. */
+export function cleanMonthly(queue: QueueWell[]): QueueWell[] {
+  return queue.filter(
+    (w) => monthlyRank(w) === 0 && wellFlags(w).length === 0,
+  );
+}
+
+export type MonthlyFilter = "all" | "top100" | "flagged" | "open";
+
+/** ``queue`` must already be in monthly order. top100 = by net oil rate
+ *  among wells still in the drop. */
+export function filterMonthly(
+  queue: QueueWell[],
+  filter: MonthlyFilter,
+): QueueWell[] {
+  if (filter === "all") return queue;
+  if (filter === "flagged") return queue.filter((w) => wellFlags(w).length > 0);
+  if (filter === "open") return queue.filter((w) => monthlyRank(w) === 0);
+  const top = new Set(
+    [...queue]
+      .filter((w) => !w.excluded)
+      .sort((a, b) => (b.net ?? 0) - (a.net ?? 0))
+      .slice(0, 100)
+      .map((w) => w.api10),
+  );
+  return queue.filter((w) => top.has(w.api10));
 }

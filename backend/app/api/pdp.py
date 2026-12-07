@@ -14,7 +14,16 @@
   GET    /api/deals/{id}/pdp/export/preview             group totals + readiness warnings
   GET    /api/deals/{id}/pdp/export.xlsx                Blue Ox PDP workbook (contract §2)
 
-Method of record: app.forecasting.daily. Rows live in ``pdp_forecasts``,
+  POST   /api/deals/{id}/pdp/monthly/run                public-monthly forecast of Land's interest wells
+  GET    /api/deals/{id}/pdp/monthly                    the run's review table
+  GET    /api/deals/{id}/pdp/monthly/forecasts          the same review rows as the daily source
+  GET    /api/deals/{id}/pdp/monthly/forecasts/{api10}/{stream}/series
+  PATCH  /api/deals/{id}/pdp/monthly/forecasts/{api10}/{stream}   manual params, revert, lock
+  POST   /api/deals/{id}/pdp/monthly/lock               lock / unlock wells
+  POST   /api/deals/{id}/pdp/monthly/exclude            keep wells out of the v2 package
+
+Method of record: app.forecasting.daily (app.forecasting.pdp_monthly for
+the monthly source). Rows live in ``pdp_forecasts``,
 never the global ``forecasts`` table.
 """
 
@@ -394,6 +403,93 @@ def list_pdp_monthly(deal_id: uuid.UUID, session: Session = Depends(get_session)
     return {"summary": pdp_monthly.summarize(rows), "rows": rows}
 
 
+class ExcludeRequest(BaseModel):
+    api10s: list[str] = Field(min_length=1)
+    excluded: bool = True
+
+
+@contextmanager
+def _monthly_errors() -> Any:
+    try:
+        yield
+    except pdp_monthly.PdpMonthlyError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@router.get("/deals/{deal_id}/pdp/monthly/forecasts")
+def list_pdp_monthly_forecasts(
+    deal_id: uuid.UUID, session: Session = Depends(get_session)
+) -> list[dict[str, Any]]:
+    """The PDP tab's monthly source: one row per (forecast well, stream)
+    in the daily review's row shape (calendar-day rates, uptime 1.0)."""
+    return pdp_monthly.stream_rows(session, _deal(session, deal_id))
+
+
+@router.get("/deals/{deal_id}/pdp/monthly/forecasts/{api10}/{stream}/series")
+def pdp_monthly_series(
+    deal_id: uuid.UUID,
+    api10: str,
+    stream: StreamName,
+    years_ahead: float = Query(5.0, gt=0, le=50),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    deal = _deal(session, deal_id)
+    try:
+        return pdp_monthly.stream_series(session, deal, api10, stream, years_ahead)
+    except pdp_monthly.PdpMonthlyError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+@router.patch("/deals/{deal_id}/pdp/monthly/forecasts/{api10}/{stream}")
+def patch_pdp_monthly_forecast(
+    deal_id: uuid.UUID,
+    api10: str,
+    stream: StreamName,
+    req: PatchRequest,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """Manual parameters, revert to the machine fit (``clear_fit_start``),
+    or (un)lock one stream. There is no fit window on monthly data: a
+    window would restart the fit's clock and pin Di at its lower bound."""
+    deal = _deal(session, deal_id)
+    if req.fit_start_date is not None:
+        raise HTTPException(422, "monthly PDP forecasts have no fit window — set manual params")
+    if req.params is not None and req.clear_fit_start:
+        raise HTTPException(422, "set either params or revert, not both")
+
+    def current() -> dict[str, Any]:
+        for r in pdp_monthly.stream_rows(session, deal):
+            if r["api10"] == api10 and r["stream"] == stream:
+                return r
+        raise HTTPException(404, f"no monthly PDP forecast for {api10}/{stream}")
+
+    with _monthly_errors():
+        edits = req.params is not None or req.clear_fit_start
+        if edits and req.locked is not False:
+            # a manual set on a stream with no row yet (e.g. gas on an
+            # oil-only forecast) has nothing to be locked
+            locked = any(
+                r["locked"]
+                for r in pdp_monthly.stream_rows(session, deal)
+                if r["api10"] == api10 and r["stream"] == stream
+            )
+            if locked:
+                raise HTTPException(409, f"{api10}/{stream} is locked — unlock first")
+        if req.locked is False:
+            pdp_monthly.set_locked(session, deal, [api10], False, stream)
+        if req.params is not None:
+            p = req.params
+            pdp_monthly.set_manual(
+                session, deal, api10, stream, qi=p.qi, di=p.Di, b=p.b, anchor_date=p.anchor_date
+            )
+        elif req.clear_fit_start:
+            pdp_monthly.revert_to_auto(session, deal, api10, stream)
+        if req.locked is True:
+            pdp_monthly.set_locked(session, deal, [api10], True, stream)
+    session.expire_all()
+    return current()
+
+
 class LockRequest(BaseModel):
     api10s: list[str] = Field(min_length=1)
     locked: bool = True
@@ -428,3 +524,28 @@ def lock_wells(
         "changed": changed,
         "locked": req.locked,
     }
+
+
+@router.post("/deals/{deal_id}/pdp/monthly/lock")
+def lock_monthly_wells(
+    deal_id: uuid.UUID, req: LockRequest, session: Session = Depends(get_session)
+) -> dict[str, Any]:
+    """Well-level sign-off on the monthly source."""
+    deal = _deal(session, deal_id)
+    try:
+        return pdp_monthly.set_locked(session, deal, req.api10s, req.locked)
+    except pdp_monthly.PdpMonthlyError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+@router.post("/deals/{deal_id}/pdp/monthly/exclude")
+def exclude_monthly_wells(
+    deal_id: uuid.UUID, req: ExcludeRequest, session: Session = Depends(get_session)
+) -> dict[str, Any]:
+    """Keep wells out of the v2 package (or put them back). An excluded
+    well is still refitted by a re-run; it is just not written."""
+    deal = _deal(session, deal_id)
+    try:
+        return pdp_monthly.set_excluded(session, deal, req.api10s, req.excluded)
+    except pdp_monthly.PdpMonthlyError as e:
+        raise HTTPException(404, str(e)) from e

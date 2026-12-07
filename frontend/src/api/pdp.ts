@@ -6,7 +6,15 @@
 import { apiFetch } from "./auth";
 
 export type PdpStream = "oil" | "gas" | "water";
-export type PdpMethod = "daily_fit" | "transfer_now" | "manual" | "shut_in";
+export type PdpMethod =
+  | "daily_fit"
+  | "transfer_now"
+  | "manual"
+  | "shut_in"
+  | "monthly_fit";
+// Where a deal's PDP forecasts come from: the seller's daily data room,
+// or public monthly production (deals with no data room).
+export type PdpSource = "daily" | "monthly";
 
 export const STREAM_COLOR: Record<PdpStream, string> = {
   oil: "#16a34a",
@@ -96,12 +104,26 @@ export interface PdpRow {
     donors?: PdpDonors;
     previous?: {
       method: string;
-      params: Record<string, number>;
-      anchor_date: string;
-    };
+      params?: Record<string, number>;
+      anchor_date?: string;
+    } | null;
   };
   manual_override: boolean;
   locked: boolean;
+  // ---- monthly source only (rates are CALENDAR-day, uptime 1.0) ----
+  source?: "monthly";
+  operator?: string | null;
+  // fitted qi before the anchor ratio; null on a manual stream
+  fitted_qi?: number | null;
+  // reported / fit volume over the trailing 6 months; null on manual
+  anchor_ratio?: number | null;
+  trailing_rate?: number | null;
+  well_status?: string;
+  well_flags?: string[];
+  nri?: number | null;
+  wi?: number | null;
+  net_oil_rate?: number;
+  excluded?: boolean;
 }
 
 export interface PdpSeries {
@@ -116,6 +138,12 @@ export interface PdpSeries {
   model: Array<{ d: string; q: number }>;
   events: Array<{ start: string; end: string }>;
   breaks: PdpBreak[];
+  // ---- monthly source only ----
+  basis?: "calday";
+  // the unscaled from-peak fit over the history (a machine fit only)
+  fit?: Array<{ d: string; q: number }>;
+  // the trailing months the fit was scaled to
+  window?: { start: string; end: string } | null;
 }
 
 export interface RunOutcome {
@@ -352,6 +380,14 @@ export const PDP_FLAG_TEXT: Record<string, string> = {
   donor_water_allocated: "Donor water is Novi TX allocation (0.970 × gas)",
   shut_in:
     "No producing day in the last 365 d — forecast zero; set manual params with a future anchor for a restart",
+  anchor_low:
+    "Trailing 6 months run more than 30% BELOW the from-peak fit — the forecast is scaled down to them",
+  anchor_high:
+    "Trailing 6 months run more than 30% ABOVE the from-peak fit — the forecast is scaled up to them",
+  di_at_bound: "Di sits on a fit bound — the decline shape is the bound",
+  no_recent_volume: "No volume on this stream in the trailing 6 months",
+  manual_off_trailing:
+    "Manual curve vs trailing 6 months outside ±30%",
 };
 
 export const PDP_METHOD_LABEL: Record<string, string> = {
@@ -359,6 +395,7 @@ export const PDP_METHOD_LABEL: Record<string, string> = {
   transfer_now: "cohort",
   manual: "manual",
   shut_in: "shut-in",
+  monthly_fit: "monthly fit",
 };
 
 export const PDP_FLAG_SHORT: Record<string, string> = {
@@ -367,4 +404,115 @@ export const PDP_FLAG_SHORT: Record<string, string> = {
   recent_break: "break",
   donor_water_allocated: "donor H₂O",
   shut_in: "shut-in",
+  anchor_low: "low",
+  anchor_high: "high",
+  di_at_bound: "Di bound",
+  no_recent_volume: "no volume",
+  manual_off_trailing: "off trailing",
 };
+
+// ---------------- monthly source (public monthly production) ----------------
+// Same review rows and chart payloads as the daily source, served from
+// pdp_monthly_forecasts. Mirrors the /pdp/monthly/* routes.
+
+const monthlyBase = (dealId: string) => `/api/deals/${dealId}/pdp/monthly`;
+
+export async function listPdpMonthlyForecasts(
+  dealId: string,
+): Promise<PdpRow[]> {
+  return jsonOrThrow(
+    await apiFetch(`${monthlyBase(dealId)}/forecasts`),
+    "list monthly PDP forecasts",
+  );
+}
+
+export async function fetchPdpMonthlySeries(
+  dealId: string,
+  api10: string,
+  stream: PdpStream,
+  yearsAhead = 5,
+): Promise<PdpSeries> {
+  return jsonOrThrow(
+    await apiFetch(
+      `${monthlyBase(dealId)}/forecasts/${api10}/${stream}/series?years_ahead=${yearsAhead}`,
+    ),
+    "load chart series",
+  );
+}
+
+// `clear_fit_start` here means "revert to the machine fit"; there is no
+// fit window on monthly data.
+export async function patchPdpMonthlyForecast(
+  dealId: string,
+  api10: string,
+  stream: PdpStream,
+  body: PdpPatch,
+): Promise<PdpRow> {
+  return jsonOrThrow(
+    await apiFetch(`${monthlyBase(dealId)}/forecasts/${api10}/${stream}`, {
+      method: "PATCH",
+      headers: JSON_HEADERS,
+      body: JSON.stringify(body),
+    }),
+    `update ${api10}/${stream}`,
+  );
+}
+
+export async function lockMonthlyWells(
+  dealId: string,
+  api10s: string[],
+  locked = true,
+): Promise<{ wells: number; streams: number; changed: number }> {
+  return jsonOrThrow(
+    await apiFetch(`${monthlyBase(dealId)}/lock`, {
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ api10s, locked }),
+    }),
+    locked ? "lock wells" : "unlock wells",
+  );
+}
+
+// Keep wells out of the v2 package (or put them back).
+export async function excludeMonthlyWells(
+  dealId: string,
+  api10s: string[],
+  excluded = true,
+): Promise<{ wells: number; changed: number }> {
+  return jsonOrThrow(
+    await apiFetch(`${monthlyBase(dealId)}/exclude`, {
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ api10s, excluded }),
+    }),
+    excluded ? "exclude wells" : "include wells",
+  );
+}
+
+// Run (or re-run) the monthly forecast for every well in Land's
+// well_interests. Manual params, locks and exclusions are kept.
+export async function runPdpMonthlyForecast(dealId: string): Promise<{
+  n_interest_wells: number;
+  as_of_month: string;
+  by_status: Record<string, number>;
+  streams_kept: number;
+}> {
+  return jsonOrThrow(
+    await apiFetch(`${monthlyBase(dealId)}/run`, { method: "POST" }),
+    "run monthly PDP forecast",
+  );
+}
+
+// The same hyperbolic re-anchored `years` later: identical curve, with
+// qi and Di restated at the new origin (b unchanged).
+export function reanchor(
+  qi: number,
+  Di: number,
+  b: number,
+  years: number,
+): { qi: number; Di: number } {
+  if (years <= 0) return { qi, Di };
+  if (b < 1e-6) return { qi: qi * Math.exp(-Di * years), Di };
+  const f = 1 + b * Di * years;
+  return { qi: qi * Math.pow(f, -1 / b), Di: Di / f };
+}

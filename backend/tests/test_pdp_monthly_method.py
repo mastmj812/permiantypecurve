@@ -11,7 +11,9 @@ from boxfit.cumulative import cum_modified_hyperbolic
 from boxfit.well import MONTHLY_COLUMNS, prepare_monthly
 
 from app.forecasting.pdp_monthly import (
+    DAYS_PER_MONTH,
     METHOD_ANCHORED,
+    METHOD_MANUAL,
     METHOD_ZERO,
     SKIP_NO_DECLINE,
     SKIP_NO_PRODUCTION,
@@ -21,6 +23,7 @@ from app.forecasting.pdp_monthly import (
     WellForecast,
     forecast_month_count,
     forecast_well,
+    manual_stream,
     model_month_volumes,
     month_index,
     month_of,
@@ -184,3 +187,73 @@ def test_only_a_pinned_di_is_flagged_at_bound() -> None:
     assert "di_at_bound" not in f.streams["oil"].flags  # Di 1.6 is well inside [0.5, 4.0]
     known = {"anchor_low", "anchor_high", "di_at_bound"}
     assert all(fl in known for sf in f.streams.values() for fl in sf.flags)
+
+
+# --- review state: engineer-set and locked streams ---------------------------
+
+
+def test_a_manual_stream_is_its_own_curve_and_zero_before_its_anchor() -> None:
+    # qi is the calendar-day rate at the anchor month; Di 0.2/yr nominal
+    # = 16.7 % 1-yr effective at b = 1. A future anchor is a restart.
+    sf = manual_stream("oil", qi=100.0, di=0.2, b=1.0, df=0.08, anchor_month=date(2026, 3, 15))
+    assert (sf.method, sf.peak_month, sf.anchor_ratio) == (METHOD_MANUAL, date(2026, 3, 1), 1.0)
+    vols = stream_volumes(sf, date(2025, 12, 1), 6)  # Jan .. Jun 2026
+    assert vols[:2] == [0.0, 0.0]
+    assert vols[2] == pytest.approx(100.0 * DAYS_PER_MONTH, rel=0.01)
+    assert vols[2] > vols[3] > vols[4] > 0
+    assert StreamForecast.from_json(sf.to_json()) == sf
+
+
+def test_kept_streams_are_not_refitted_and_report_their_tail_ratio() -> None:
+    first = forecast_well(_well(48), as_of=date(2024, 12, 1), streams=("oil", "gas"))
+    assert isinstance(first, WellForecast)
+    locked = StreamForecast.from_json({**first.streams["oil"].to_json(), "locked": True})
+    manual = manual_stream("gas", qi=500.0, di=0.3, b=1.0, df=0.08, anchor_month=date(2024, 12, 1))
+    # six more months at HALF the old level: an unkept oil stream would re-anchor near 0.5
+    later = forecast_well(
+        _well(54, last_level=0.5),
+        as_of=date(2025, 6, 1),
+        streams=("oil", "gas"),
+        keep={"oil": locked, "gas": manual},
+    )
+    assert isinstance(later, WellForecast)
+    oil, gas = later.streams["oil"], later.streams["gas"]
+    assert (oil.qi, oil.di, oil.b, oil.anchor_ratio, oil.locked) == (
+        locked.qi,
+        locked.di,
+        locked.b,
+        locked.anchor_ratio,
+        True,
+    )
+    assert oil.tail_ratio == pytest.approx(0.5, abs=0.03)  # reported / the kept curve
+    assert gas.method == METHOD_MANUAL and (gas.qi, gas.di) == (500.0, 0.3)
+    assert gas.tail_ratio is not None and gas.trailing_rate is not None
+
+
+def test_manual_parameters_override_the_zero_and_too_short_classes() -> None:
+    restart = manual_stream("oil", qi=80.0, di=0.4, b=1.0, df=0.08, anchor_month=date(2026, 6, 1))
+    dead = _well(40)
+    dead.loc[dead.index[-14:], ["oil_bbl", "gas_mcf", "water_bbl"]] = 0.0
+    f = forecast_well(dead, as_of=date(2024, 4, 1), keep={"oil": restart})
+    assert isinstance(f, WellForecast) and f.status == "producing"
+    assert set(f.streams) == {"oil"} and "manual_only" in f.flags
+    young = forecast_well(_well(8), as_of=date(2021, 8, 1), keep={"oil": restart})
+    assert isinstance(young, WellForecast) and "fewer_than_12_producing_months" in young.flags
+    # a LOCKED machine stream does not: a dead well stays a zero forecast
+    f0 = forecast_well(_well(60), as_of=date(2025, 12, 1), streams=("oil",))
+    assert isinstance(f0, WellForecast)
+    kept = StreamForecast.from_json({**f0.streams["oil"].to_json(), "locked": True})
+    z = forecast_well(dead, as_of=date(2024, 4, 1), keep={"oil": kept})
+    assert isinstance(z, WellForecast) and z.status == "shut_in"
+
+
+def test_a_manual_curve_is_only_compared_over_the_months_it_exists() -> None:
+    from app.forecasting.pdp_monthly import with_tail
+
+    m = _well(48)  # Jan 2021 .. Dec 2024
+    last = float(m["oil_bbl"].iloc[-1]) / DAYS_PER_MONTH
+    # anchored at the LAST reported month at that month's own rate: ratio ~1, not ~6
+    at_end = manual_stream("oil", qi=last, di=0.3, b=1.0, df=0.08, anchor_month=date(2024, 12, 1))
+    assert with_tail(at_end, m).tail_ratio == pytest.approx(1.0, abs=0.05)
+    future = manual_stream("oil", qi=last, di=0.3, b=1.0, df=0.08, anchor_month=date(2025, 6, 1))
+    assert with_tail(future, m).tail_ratio is None

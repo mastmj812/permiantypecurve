@@ -40,6 +40,10 @@ export interface MapState {
   // Selection persists across tab switches like the rest of the nav state.
   pdpDealId: string | null;
   setPdpDealId: (id: string | null) => void;
+  // Which forecasts the tab reviews: seller daily (VDR) or public
+  // monthly. null = not chosen yet — the page picks from what the deal has.
+  pdpSource: "daily" | "monthly" | null;
+  setPdpSource: (source: "daily" | "monthly" | null) => void;
   pdpSelection: { api10: string; stream: "oil" | "gas" | "water" } | null;
   setPdpSelection: (
     sel: { api10: string; stream: "oil" | "gas" | "water" } | null,
@@ -288,7 +292,10 @@ export const useMapStore = create<MapState>((set) => ({
     set((s) => ({ fitRequest: { bounds, nonce: (s.fitRequest?.nonce ?? 0) + 1 } })),
   pdpDealId: null,
   // A different deal invalidates the well/stream selection.
-  setPdpDealId: (pdpDealId) => set({ pdpDealId, pdpSelection: null }),
+  setPdpDealId: (pdpDealId) =>
+    set({ pdpDealId, pdpSelection: null, pdpSource: null }),
+  pdpSource: null,
+  setPdpSource: (pdpSource) => set({ pdpSource, pdpSelection: null }),
   pdpSelection: null,
   setPdpSelection: (pdpSelection) => set({ pdpSelection }),
   pdpHelpOpen: !pdpHelpSeen(),

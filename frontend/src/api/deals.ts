@@ -541,6 +541,10 @@ export interface BlueOxPdpStatus {
   n_monthly_wells: number;
   n_monthly_skipped: number;
   monthly_data_through: string | null;
+  // review state of the monthly wells (PDP tab, monthly source)
+  n_monthly_signed: number;
+  n_monthly_manual: number;
+  n_monthly_excluded: number;
 }
 
 // PDP from public monthly production (deals with no seller data room).

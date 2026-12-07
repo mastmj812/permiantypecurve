@@ -91,6 +91,9 @@ class PdpSummary:
     n_monthly_wells: int = 0  # forecast from public monthly data (not skipped)
     n_monthly_skipped: int = 0
     monthly_data_through: date | None = None
+    n_monthly_signed: int = 0  # every stream locked
+    n_monthly_manual: int = 0  # at least one engineer-set stream
+    n_monthly_excluded: int = 0  # kept out of the drop by the engineer
 
 
 def summary(session: Session, deal: Deal) -> PdpSummary:
@@ -102,10 +105,24 @@ def summary(session: Session, deal: Deal) -> PdpSummary:
     daily_apis = {r[0] for r in rows}
     monthly = session.execute(
         select(
-            PdpMonthlyForecast.api10, PdpMonthlyForecast.status, PdpMonthlyForecast.data_through
+            PdpMonthlyForecast.api10,
+            PdpMonthlyForecast.status,
+            PdpMonthlyForecast.data_through,
+            PdpMonthlyForecast.excluded,
+            PdpMonthlyForecast.streams,
         ).where(PdpMonthlyForecast.deal_id == deal.id)
     ).all()
-    live = [m for m in monthly if m[1] != "skipped" and m[0] not in daily_apis]
+    fc = [m for m in monthly if m[1] != "skipped" and m[0] not in daily_apis]
+    live = [m for m in fc if not m[3]]
+
+    def _all_locked(streams: Any) -> bool:
+        return bool(streams) and all(v.get("locked") for v in streams.values())
+
+    def _any_manual(streams: Any) -> bool:
+        return any(
+            v.get("method") == monthly_method.METHOD_MANUAL for v in (streams or {}).values()
+        )
+
     return PdpSummary(
         n_wells=len(daily_apis),
         n_streams=len(rows),
@@ -115,6 +132,9 @@ def summary(session: Session, deal: Deal) -> PdpSummary:
         n_monthly_wells=len(live),
         n_monthly_skipped=sum(1 for m in monthly if m[1] == "skipped"),
         monthly_data_through=max((m[2] for m in live if m[2] is not None), default=None),
+        n_monthly_signed=sum(1 for m in live if _all_locked(m[4])),
+        n_monthly_manual=sum(1 for m in live if _any_manual(m[4])),
+        n_monthly_excluded=len(fc) - len(live),
     )
 
 
@@ -312,7 +332,8 @@ def _monthly_wells(
             select(PdpMonthlyForecast).where(PdpMonthlyForecast.deal_id == deal.id)
         ).scalars()
     )
-    rows = [r for r in all_rows if r.status != "skipped" and r.api10 not in exclude]
+    forecast = [r for r in all_rows if r.status != "skipped" and r.api10 not in exclude]
+    rows = [r for r in forecast if not r.excluded]
     if not rows:
         return [], []
     headers = _headers(session, sorted(r.api10 for r in rows))
@@ -343,9 +364,7 @@ def _monthly_wells(
                 months=months,
                 oil=vols("oil") or [0.0] * n,
                 gas=vols("gas") or [0.0] * n,
-                water=vols("water")
-                if water is not None and water.method == monthly_method.METHOD_ANCHORED
-                else None,
+                water=vols("water") if water is not None and water.forecasts else None,
                 status=r.status,
                 data_through=r.data_through,
                 volume_source=MONTHLY_SOURCE,
@@ -373,9 +392,26 @@ def _monthly_wells(
             sum(1 for r in rows if r.status in ("shut_in", "inactive")),
         ),
         ("pdp_monthly_interest_wells_not_forecast", len(skipped)),
-        ("pdp_monthly_review_status", "machine forecast, not reviewed per well"),
+        ("pdp_monthly_review_status", _monthly_review_status(rows, len(forecast) - len(rows))),
     ]
     return wells, manifest
+
+
+def _monthly_review_status(rows: list[PdpMonthlyForecast], n_excluded: int) -> str:
+    def raws(r: PdpMonthlyForecast) -> list[Any]:
+        return list((r.streams or {}).values())
+
+    signed = sum(1 for r in rows if raws(r) and all(v.get("locked") for v in raws(r)))
+    manual = sum(
+        1 for r in rows if any(v.get("method") == monthly_method.METHOD_MANUAL for v in raws(r))
+    )
+    if not (signed or manual or n_excluded):
+        return "machine forecast, not reviewed per well"
+    return (
+        f"{signed} of {len(rows)} wells signed off by the engineer; {manual} with engineer-set "
+        f"parameters on at least one stream (no anchor ratio); {n_excluded} forecast wells left "
+        "out by the engineer; the rest are machine forecasts"
+    )
 
 
 def assemble_block(

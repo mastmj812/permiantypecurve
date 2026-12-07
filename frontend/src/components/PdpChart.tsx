@@ -14,6 +14,13 @@
 // Model and actuals are both PRODUCING-DAY rates; uptime is applied only
 // to volumes, so the curve should sit on the dots, not under them.
 // Click anywhere in the plot -> onPickDate(YYYY-MM-DD).
+//
+// Monthly source (series.basis = "calday"): the dots are reported
+// calendar-day rates per month, the black line is the forecast model
+// (the fit x its anchor ratio, or the manual curve), and two extras show
+// how the level was set:
+//   * coloured dashes  the unscaled from-peak fit
+//   * blue band        the trailing months the fit was scaled to
 
 import { useMemo } from "react";
 
@@ -50,6 +57,7 @@ export function PdpChart({
   onPickDate,
 }: Props) {
   const color = STREAM_COLOR[series.stream];
+  const monthly = series.basis === "calday";
   const plot = {
     x: PAD.left,
     y: PAD.top,
@@ -65,9 +73,14 @@ export function PdpChart({
       q: number;
     }>;
     const model = series.model.filter((p) => p.q > 0);
+    const fit = (series.fit ?? []).filter((p) => p.q > 0);
     const t0 = ts(series.actual[0]?.d ?? series.anchor_date);
     const t1 = Math.max(ts(series.data_through), ...model.map((p) => ts(p.d)));
-    const qs = [...pts.map((p) => p.q), ...model.map((p) => p.q)];
+    const qs = [
+      ...pts.map((p) => p.q),
+      ...model.map((p) => p.q),
+      ...fit.map((p) => p.q),
+    ];
     const qMax = Math.max(10, ...qs);
     // Down to the lowest plotted value, but never more than 3 decades
     // under the max (a 50-yr tail would otherwise flatten the history).
@@ -108,6 +121,7 @@ export function PdpChart({
       xTicks,
       histPath: path(hist),
       fwdPath: path(fwd),
+      fitPath: path(fit),
     };
   }, [series, plot.x, plot.y, plot.w, plot.h]);
 
@@ -146,7 +160,7 @@ export function PdpChart({
       height={height}
       className="decline-chart"
       role="img"
-      aria-label={`${series.stream} daily rate`}
+      aria-label={`${series.stream} ${monthly ? "monthly" : "daily"} rate`}
     >
       <rect
         x={plot.x}
@@ -213,6 +227,22 @@ export function PdpChart({
           <title>{`shut-in ${ev.start} → ${ev.end}`}</title>
         </rect>
       ))}
+      {series.window && (
+        <rect
+          x={geom.x(ts(series.window.start))}
+          y={plot.y}
+          width={Math.max(
+            1,
+            geom.x(ts(series.window.end) + 30 * DAY_MS) -
+              geom.x(ts(series.window.start)),
+          )}
+          height={plot.h}
+          fill="#3b82f6"
+          opacity={0.1}
+        >
+          <title>{`level set on ${series.window.start.slice(0, 7)} → ${series.window.end.slice(0, 7)}`}</title>
+        </rect>
+      )}
       {series.breaks
         .filter((b) => b.kind === "choke_change")
         .map((b) => (
@@ -251,11 +281,22 @@ export function PdpChart({
           key={p.d}
           cx={geom.x(ts(p.d))}
           cy={geom.y(p.q)}
-          r={1.6}
+          r={monthly ? 2.6 : 1.6}
           fill={color}
-          opacity={0.45}
+          opacity={monthly ? 0.8 : 0.45}
         />
       ))}
+      {geom.fitPath && (
+        <path
+          d={geom.fitPath}
+          fill="none"
+          stroke={color}
+          strokeWidth={1.25}
+          strokeDasharray="3 3"
+        >
+          <title>from-peak fit, before the anchor ratio</title>
+        </path>
+      )}
       <path d={geom.histPath} fill="none" stroke="#111827" strokeWidth={1.75} />
       <path
         d={geom.fwdPath}
@@ -282,7 +323,7 @@ export function PdpChart({
         fontSize="13"
         fill="#374151"
       >
-        {`${series.stream} — producing-day ${UNITS[series.stream]} (log)`}
+        {`${series.stream} — ${monthly ? "calendar-day" : "producing-day"} ${UNITS[series.stream]} (log)`}
       </text>
     </svg>
   );
