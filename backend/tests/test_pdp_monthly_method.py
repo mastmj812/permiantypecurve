@@ -257,3 +257,42 @@ def test_a_manual_curve_is_only_compared_over_the_months_it_exists() -> None:
     assert with_tail(at_end, m).tail_ratio == pytest.approx(1.0, abs=0.05)
     future = manual_stream("oil", qi=last, di=0.3, b=1.0, df=0.08, anchor_month=date(2025, 6, 1))
     assert with_tail(future, m).tail_ratio is None
+
+
+# --- a borrowed decline for a well too young to fit ---------------------------
+
+
+def test_cohort_suggestion_sits_on_the_wells_own_peak_and_matches_the_last_six_months() -> None:
+    from app.forecasting.pdp_monthly import applied_volumes, suggest_from_cohort
+
+    m = _well(8, level=0.7)  # follows QI x 0.7 on DI / B from Jan 2021
+    s = suggest_from_cohort("oil", m, cohort_di=DI, b=B, df=DF)
+    assert s is not None
+    # the well IS the cohort shape: the suggestion recovers its level, on its own peak
+    assert (s.anchor_month, s.months_past_peak, s.window_months) == (date(2021, 1, 1), 7, 6)
+    assert s.qi == pytest.approx(QI * 0.7, rel=1e-6) and (s.di, s.b) == (DI, B)
+    # a steeper cohort still reproduces the trailing six months' volume exactly
+    steep = suggest_from_cohort("oil", m, cohort_di=3.0, b=1.1, df=DF)
+    assert steep is not None and steep.qi > s.qi
+    sf = manual_stream(
+        "oil", qi=steep.qi, di=steep.di, b=steep.b, df=steep.df, anchor_month=steep.anchor_month
+    )
+    got = float(applied_volumes(sf, month_index(date(2021, 3, 1)), 6).sum())
+    assert got == pytest.approx(float(m["oil_bbl"].iloc[-6:].sum()), rel=1e-9)
+
+
+def test_cohort_suggestion_ignores_months_before_a_late_peak() -> None:
+    from app.forecasting.pdp_monthly import suggest_from_cohort
+
+    m = _well(8)
+    # ramp-up: the first five months are small, the peak is the sixth month (Jun 2021)
+    for col in ("oil_bbl", "rate_calday_bopd"):
+        top = float(m[col].iloc[0])
+        m.loc[m.index[:5], col] = top * 0.05
+        m.loc[m.index[5:], col] = [top * f for f in (1.0, 0.85, 0.75)]
+    s = suggest_from_cohort("oil", m, cohort_di=DI, b=B, df=DF)
+    assert s is not None
+    assert (s.anchor_month, s.months_past_peak, s.window_months) == (date(2021, 6, 1), 2, 3)
+    dead = _well(8)
+    dead[["gas_mcf", "rate_calday_mcfd"]] = 0.0
+    assert suggest_from_cohort("gas", dead, cohort_di=DI, b=B, df=DF) is None

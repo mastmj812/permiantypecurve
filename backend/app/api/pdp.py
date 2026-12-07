@@ -19,6 +19,7 @@
   GET    /api/deals/{id}/pdp/monthly/forecasts          the same review rows as the daily source
   GET    /api/deals/{id}/pdp/monthly/forecasts/{api10}/{stream}/series
   PATCH  /api/deals/{id}/pdp/monthly/forecasts/{api10}/{stream}   manual params, revert, lock
+  POST   /api/deals/{id}/pdp/monthly/forecasts/{api10}/{stream}/suggest   Di from same-bench offsets
   POST   /api/deals/{id}/pdp/monthly/lock               lock / unlock wells
   POST   /api/deals/{id}/pdp/monthly/exclude            keep wells out of the v2 package
 
@@ -71,6 +72,9 @@ class ManualParams(BaseModel):
     Di: float = Field(gt=0)
     b: float = Field(ge=0)
     anchor_date: date
+    # Monthly source only: where the numbers came from when they were a
+    # suggestion (the offset cohort) — stored with the stream, provenance.
+    basis: dict[str, Any] | None = None
 
 
 class PatchRequest(BaseModel):
@@ -480,7 +484,15 @@ def patch_pdp_monthly_forecast(
         if req.params is not None:
             p = req.params
             pdp_monthly.set_manual(
-                session, deal, api10, stream, qi=p.qi, di=p.Di, b=p.b, anchor_date=p.anchor_date
+                session,
+                deal,
+                api10,
+                stream,
+                qi=p.qi,
+                di=p.Di,
+                b=p.b,
+                anchor_date=p.anchor_date,
+                basis=p.basis,
             )
         elif req.clear_fit_start:
             pdp_monthly.revert_to_auto(session, deal, api10, stream)
@@ -524,6 +536,19 @@ def lock_wells(
         "changed": changed,
         "locked": req.locked,
     }
+
+
+@router.post("/deals/{deal_id}/pdp/monthly/forecasts/{api10}/{stream}/suggest")
+def suggest_pdp_monthly(
+    deal_id: uuid.UUID, api10: str, stream: StreamName, session: Session = Depends(get_session)
+) -> dict[str, Any]:
+    """Manual parameters borrowed from same-bench offsets for a stream the
+    method cannot fit. A suggestion: nothing on the deal changes (missing
+    donor fits are stored in the global forecasts table, as in the daily
+    method)."""
+    deal = _deal(session, deal_id)
+    with _monthly_errors():
+        return pdp_monthly.suggest_manual(session, deal, api10, stream)
 
 
 @router.post("/deals/{deal_id}/pdp/monthly/lock")

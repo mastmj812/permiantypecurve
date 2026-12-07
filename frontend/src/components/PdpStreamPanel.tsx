@@ -11,10 +11,12 @@ import {
   STREAM_COLOR,
   effectiveFromNominal,
   reanchor,
+  type PdpDonors,
   type PdpPatch,
   type PdpRow,
   type PdpSeries,
   type PdpStream,
+  type PdpSuggestion,
 } from "../api/pdp";
 import { PdpChart } from "./PdpChart";
 
@@ -38,6 +40,9 @@ interface Props {
   // Public-monthly source: calendar-day rates, no fit window (a window
   // would restart the fit clock) — the override is manual parameters.
   monthly?: boolean;
+  // Monthly source, a stream with no forecast: fetch manual parameters
+  // borrowed from same-bench offsets (null = it failed; the page shows why).
+  onSuggest?: (stream: PdpStream) => Promise<PdpSuggestion | null>;
 }
 
 export function PdpStreamPanel({
@@ -47,6 +52,7 @@ export function PdpStreamPanel({
   chartWidth,
   onPatch,
   monthly = false,
+  onSuggest,
 }: Props) {
   const stream = row.stream;
   const locked = row.locked;
@@ -62,6 +68,16 @@ export function PdpStreamPanel({
   );
   const [b, setB] = useState(row.b.toFixed(3));
   const [anchor, setAnchor] = useState(row.anchor_date);
+  // The offset suggestion last put in the form, as typed (so Apply can
+  // tell whether the numbers are still the suggestion's).
+  const [suggested, setSuggested] = useState<{
+    qi: string;
+    di: string;
+    b: string;
+    anchor: string;
+    basis: PdpDonors;
+  } | null>(null);
+  const [suggesting, setSuggesting] = useState(false);
 
   useEffect(() => {
     setFitStart(row.fit_start_date ?? "");
@@ -69,6 +85,7 @@ export function PdpStreamPanel({
     setDi(row.method === "none" ? "" : row.Di.toFixed(3));
     setB(row.b.toFixed(3));
     setAnchor(row.anchor_date);
+    setSuggested(null);
   }, [row]);
 
   const manualEff =
@@ -94,6 +111,37 @@ export function PdpStreamPanel({
     setB("1.000");
     setAnchor(row.data_through);
   };
+  const suggestFromOffsets = async () => {
+    if (!onSuggest) return;
+    setSuggesting(true);
+    try {
+      const s = await onSuggest(stream);
+      if (!s) return;
+      const next = {
+        qi: s.qi.toFixed(1),
+        di: s.Di.toFixed(3),
+        b: s.b.toFixed(3),
+        anchor: s.anchor_date,
+        basis: s.basis,
+      };
+      setQi(next.qi);
+      setDi(next.di);
+      setB(next.b);
+      setAnchor(next.anchor);
+      setSuggested(next);
+    } finally {
+      setSuggesting(false);
+    }
+  };
+  // The cohort stays attached only while the form still holds its numbers.
+  const basisToSend =
+    suggested &&
+    suggested.qi === qi &&
+    suggested.di === di &&
+    suggested.b === b &&
+    suggested.anchor === anchor
+      ? suggested.basis
+      : undefined;
   const anchorAtThrough = () => {
     const r = reanchor(row.qi, row.Di, row.b, yearsToThrough);
     setQi(r.qi.toFixed(1));
@@ -202,8 +250,35 @@ export function PdpStreamPanel({
             .map(([k, v]) => `${k} ${v}`)
             .join(", ")}
           ), Di median {donors.di_median.toFixed(2)} (IQR{" "}
-          {donors.di_p25.toFixed(2)}–{donors.di_p75.toFixed(2)}), decline from{" "}
-          {row.data_through}.
+          {donors.di_p25.toFixed(2)}–{donors.di_p75.toFixed(2)}),{" "}
+          {donors.kind === "cohort_di"
+            ? `on this stream's own peak (${row.anchor_date.slice(0, 7)}), scaled to the trailing months`
+            : `decline from ${row.data_through}`}
+          .{donors.di_at_bound ? " The donors' median Di sits on the fit bound." : ""}
+        </p>
+      )}
+      {suggested && (
+        <p className="muted pdp-note">
+          Suggested from {suggested.basis.n} same-bench donors within{" "}
+          {suggested.basis.radius_mi} mi (
+          {Object.entries(suggested.basis.by_bench)
+            .map(([k, v]) => `${k} ${v}`)
+            .join(", ")}
+          ): Di median {suggested.basis.di_median.toFixed(2)}/yr (IQR{" "}
+          {suggested.basis.di_p25.toFixed(2)}–
+          {suggested.basis.di_p75.toFixed(2)}), b from the bench prior, on this
+          stream's own peak ({suggested.anchor.slice(0, 7)},{" "}
+          {suggested.basis.months_past_peak ?? "?"} months ago), qi scaled to
+          the last {suggested.basis.window_months ?? 6} months.{" "}
+          {suggested.basis.di_at_bound && (
+            <b>
+              The donors' median Di sits on the fit bound — it is the bound,
+              not a measured decline.{" "}
+            </b>
+          )}
+          Not stored
+          until you <b>Apply</b>
+          {basisToSend ? "" : " — edited since, so the cohort note is dropped"}.
         </p>
       )}
       {breaks.length > 0 && (
@@ -286,6 +361,17 @@ export function PdpStreamPanel({
               start from the last 6 months
             </button>
           )}
+          {none && onSuggest && (
+            <button
+              type="button"
+              className="link-btn"
+              disabled={suggesting}
+              onClick={() => void suggestFromOffsets()}
+              title="Di = the median from-peak Di of same-bench offsets (5 mi, then 10 mi; first production 2016 or later; 24+ months), b = the bench prior, placed on this stream's own peak month with qi scaled to the trailing 6 months. Fills the form only."
+            >
+              {suggesting ? "finding offsets…" : "suggest from offsets"}
+            </button>
+          )}
           {monthly && !none && (
             <button
               type="button"
@@ -353,6 +439,7 @@ export function PdpStreamPanel({
                     Di: parseFloat(di),
                     b: parseFloat(b),
                     anchor_date: anchor,
+                    ...(basisToSend ? { basis: basisToSend } : {}),
                   },
                 },
                 "saving params",

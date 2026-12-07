@@ -56,7 +56,7 @@ import pandas as pd
 from boxfit.cumulative import cum_modified_hyperbolic
 from boxfit.fit import detect_at_bound
 from boxfit.types import ForecastResult
-from boxfit.well import fit_well_streams
+from boxfit.well import detect_stream_peaks, fit_well_streams
 
 TRAIL_MONTHS = 6
 MIN_PRODUCING_MONTHS = 12
@@ -110,6 +110,9 @@ class StreamForecast:
     locked: bool = False
     tail_ratio: float | None = None
     previous: dict[str, Any] | None = None  # the machine fit a manual edit replaced
+    # Where engineer-set parameters came from, when they were a suggestion
+    # (the same-bench offset cohort that lent Di) — provenance only.
+    basis: dict[str, Any] | None = None
 
     @property
     def forecasts(self) -> bool:
@@ -131,6 +134,7 @@ class StreamForecast:
             "locked": self.locked,
             "tail_ratio": self.tail_ratio,
             "previous": self.previous,
+            "basis": self.basis,
         }
 
     @classmethod
@@ -150,6 +154,7 @@ class StreamForecast:
             locked=bool(raw.get("locked", False)),
             tail_ratio=raw.get("tail_ratio"),
             previous=raw.get("previous"),
+            basis=raw.get("basis"),
         )
 
 
@@ -243,6 +248,7 @@ def manual_stream(
     df: float,
     anchor_month: date,
     previous: dict[str, Any] | None = None,
+    basis: dict[str, Any] | None = None,
 ) -> StreamForecast:
     """Engineer-set parameters: ``qi`` is the calendar-day rate at the
     start of ``anchor_month``; no anchor ratio is applied."""
@@ -256,6 +262,56 @@ def manual_stream(
         peak_month=date(anchor_month.year, anchor_month.month, 1),
         anchor_ratio=1.0,
         previous=previous,
+        basis=basis,
+    )
+
+
+@dataclass(frozen=True)
+class Suggestion:
+    """Manual parameters proposed for a stream the method cannot fit."""
+
+    qi: float  # calendar-day rate at the start of ``anchor_month``
+    di: float  # the cohort's from-peak Di, nominal per year, unchanged
+    b: float
+    df: float
+    anchor_month: date  # the stream's OWN peak month
+    months_past_peak: int
+    window_months: int  # trailing months at or after the peak that set the level
+
+
+def suggest_from_cohort(
+    stream: str, monthly: pd.DataFrame, *, cohort_di: float, b: float, df: float
+) -> Suggestion | None:
+    """The anchored method with a BORROWED shape, for a well too young to
+    fit: the decline of same-bench offsets (``cohort_di`` — their median
+    from-peak Di — with ``b``) placed on the stream's own peak month,
+    scaled so the model matches the reported volume of the trailing
+    :data:`TRAIL_MONTHS` months. Months before the peak are left out of
+    both sides (a well that peaked inside the window). None when the
+    stream has no real peak or no volume to scale to."""
+    m = monthly.sort_values("prod_date").reset_index(drop=True)
+    p = detect_stream_peaks(m).get(stream)
+    if p is None or cohort_di <= 0:
+        return None
+    peak = date(p.peak_month_date.year, p.peak_month_date.month, 1)
+    tail = m.tail(TRAIL_MONTHS)
+    last = pd.Timestamp(tail["prod_date"].iloc[-1])
+    k_last = month_index(date(last.year, last.month, 1)) - month_index(peak)
+    k0 = k_last - len(tail) + 1
+    unit = model_month_volumes(1.0, cohort_di, b, df, k0, len(tail))
+    live = np.arange(k0, k0 + len(tail)) >= 0
+    actual = float(tail[VOLUME_COL[stream]].to_numpy(dtype=float)[live].sum())
+    model = float(unit[live].sum())
+    if actual <= 0 or model <= 0:
+        return None
+    return Suggestion(
+        qi=actual / model,
+        di=float(cohort_di),
+        b=float(b),
+        df=float(df),
+        anchor_month=peak,
+        months_past_peak=int(k_last),
+        window_months=int(live.sum()),
     )
 
 
