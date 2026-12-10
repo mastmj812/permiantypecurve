@@ -115,6 +115,8 @@ _FETCH_ONE_SQL = text(
         we.completion_vintage_bucket,
         we.is_horizontal,
         we.directional_survey_is_planned,
+        we.formation_blueox_source,
+        wls.lat_tvd_p50_ft,
         we.eur_50yr_oil_bbl                  AS novi_oil_eur,
         we.lateral_closer_xy_ft,
         wdq.water_source,
@@ -124,6 +126,7 @@ _FETCH_ONE_SQL = text(
     LEFT JOIN curated.enverus_lateral_lines ell ON ell.api10 = we.api10
     LEFT JOIN curated.water_data_quality wdq ON wdq.api10 = we.api10
     LEFT JOIN curated.dev_scenario ds ON ds.api10 = we.api10
+    LEFT JOIN curated.well_lateral_survey wls ON wls.api10 = we.api10
     WHERE we.api10 = :api10
     """
 )
@@ -166,6 +169,8 @@ def _row_to_dto(row) -> WellHeader:  # type: ignore[no-untyped-def]
         completion_vintage_bucket=row["completion_vintage_bucket"],
         is_horizontal=row["is_horizontal"],
         directional_survey_is_planned=row["directional_survey_is_planned"],
+        formation_blueox_source=row["formation_blueox_source"],
+        lat_tvd_p50_ft=_to_float(row["lat_tvd_p50_ft"]),
         novi_oil_eur=_to_float(row["novi_oil_eur"]),
         lateral_closer_xy_ft=_to_float(row["lateral_closer_xy_ft"]),
         water_source=row["water_source"],
@@ -237,6 +242,8 @@ _HEADER_COLUMNS_SQL = f"""
     we.completion_vintage_bucket,
     we.is_horizontal,
     we.directional_survey_is_planned,
+    we.formation_blueox_source,
+    wls.lat_tvd_p50_ft,
     we.eur_50yr_oil_bbl                  AS novi_oil_eur,
     we.lateral_closer_xy_ft,
     wdq.water_source,
@@ -306,6 +313,7 @@ def fetch_well_headers(
         LEFT JOIN curated.enverus_lateral_lines ell ON ell.api10 = we.api10
         LEFT JOIN curated.water_data_quality wdq ON wdq.api10 = we.api10
         LEFT JOIN curated.dev_scenario ds ON ds.api10 = we.api10
+        LEFT JOIN curated.well_lateral_survey wls ON wls.api10 = we.api10
         WHERE {" AND ".join(where_clauses)}
         ORDER BY we.api10
         """

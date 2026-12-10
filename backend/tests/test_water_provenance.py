@@ -50,6 +50,8 @@ def _full_row(**overrides: object) -> dict[str, object]:
         "completion_vintage_bucket": None,
         "is_horizontal": True,
         "directional_survey_is_planned": None,
+        "formation_blueox_source": None,
+        "lat_tvd_p50_ft": None,
         "novi_oil_eur": None,
         "lateral_closer_xy_ft": None,
         "water_source": None,

@@ -79,6 +79,15 @@ class WellHeader:
     is_horizontal: bool | None = None
     # Formation-trust flag. See class docstring.
     directional_survey_is_planned: bool | None = None
+    # Which source produced formation_blueox (curated.wells_enriched
+    # .formation_blueox_source): novi / enverus / rule_step1 / rule_step3 /
+    # ratified_override. Display only.
+    formation_blueox_source: str | None = None
+    # Median survey TVD along the lateral (curated.well_lateral_survey
+    # .lat_tvd_p50_ft). The depth the warehouse tag rule judges on; NULL
+    # when the well has no directional survey. ``tvd_ft`` stays the vendor
+    # header TVD and is what forecasts and exports read.
+    lat_tvd_p50_ft: float | None = None
     # Novi's 50-yr oil EUR (curated.wells_enriched.eur_50yr_oil_bbl).
     # Pure passthrough; the Review table surfaces it as a benchmark
     # column. None when Novi hasn't forecasted the well.

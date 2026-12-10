@@ -1,9 +1,12 @@
 // GunBarrel — cross-section view of the staged wells, oriented
 // perpendicular to the cohort's mean lateral azimuth. Each well
 // projects to a single point: X = perpendicular offset from the cohort
-// centroid (ft), Y = TVD (ft, inverted so deeper draws lower). Solid
-// circles for known TVD; open circles for wells whose TVD is missing
-// (placed at the cohort mean as a fallback so they still show up).
+// centroid (ft), Y = TVD (ft, inverted so deeper draws lower). The depth
+// is the survey's lateral median where the well has a survey, else the
+// header TVD (gunBarrelDepth.ts). Solid circle = survey landing; open
+// circle = header TVD; open circle with a cross = planned survey or a
+// round-100 header (not a drilled depth); dashed open circle = no depth
+// at all (placed at the cohort mean so the well still shows up).
 //
 // The user clicks circles to toggle whether each well will be added to
 // the cohort when they hit "Add N selected" in the inspect modal.
@@ -20,6 +23,13 @@ import { useId, useMemo, useRef, useState } from "react";
 
 import type { WellDetailLite } from "../api/wells";
 import { colorForBlueox } from "../map/formations";
+import {
+  DEPTH_BASIS_LABEL,
+  depthBasisOf,
+  isMeasuredDepth,
+  isSuspectDepth,
+  plotDepthFt,
+} from "./gunBarrelDepth";
 import { COHORT_HALO_COLOR } from "../map/wellsLayers";
 
 export interface GunBarrelProps {
@@ -149,7 +159,7 @@ function computeFrame(usable: WellDetailLite[]): Frame | null {
   // TVD fallback: mean of known TVDs across the cohort. Missing-TVD
   // wells get this value + an "estimated" flag for the renderer.
   const knownTvds = usable
-    .map((w) => w.tvd_ft)
+    .map((w) => plotDepthFt(w))
     .filter((v): v is number => v != null && Number.isFinite(v));
   const meanTvd =
     knownTvds.length > 0
@@ -176,12 +186,12 @@ function projectIntoFrame(
     const dyFt = (midLat - frame.cLat) * FT_PER_DEG_LAT;
     // Signed projection onto the perpendicular axis.
     const offsetFt = dxFt * frame.perpX + dyFt * frame.perpY;
-    const tvdKnown = w.tvd_ft != null && Number.isFinite(w.tvd_ft);
+    const depth = plotDepthFt(w);
     return {
       api10: w.api10,
       offsetFt,
-      tvd: tvdKnown ? w.tvd_ft! : frame.meanTvd,
-      tvdEstimated: !tvdKnown,
+      tvd: depth ?? frame.meanTvd,
+      tvdEstimated: depth == null,
       well: w,
     };
   });
@@ -305,9 +315,7 @@ export function GunBarrel({
     return projectIntoFrame(
       contextWells.filter(
         (w) =>
-          !stagedSet.has(w.api10) &&
-          w.tvd_ft != null &&
-          Number.isFinite(w.tvd_ft),
+          !stagedSet.has(w.api10) && plotDepthFt(w) != null,
       ),
       frame,
     );
@@ -620,22 +628,30 @@ export function GunBarrel({
           shows the standard tooltip — formation + TVD is the value
           ("is there a BS2_C right above these?"). Drawn first so the
           staged circles always paint on top. */}
-      {contextProjected.map((p) => (
-        <circle
-          key={`ctx-${p.api10}`}
-          cx={xScale(sgn * p.offsetFt)}
-          cy={yScale(p.tvd)}
-          r={CONTEXT_RADIUS}
-          fill={CONTEXT_COLOR}
-          stroke={CONTEXT_COLOR}
-          strokeWidth={1}
-          opacity={0.35}
-          onMouseEnter={() => setHover(p)}
-          onMouseLeave={() =>
-            setHover((h) => (h?.api10 === p.api10 ? null : h))
-          }
-        />
-      ))}
+      {contextProjected.map((p) => {
+        const basis = depthBasisOf(p.well);
+        const cx = xScale(sgn * p.offsetFt);
+        const cy = yScale(p.tvd);
+        return (
+          <g key={`ctx-${p.api10}`} opacity={0.35}>
+            <circle
+              cx={cx}
+              cy={cy}
+              r={CONTEXT_RADIUS}
+              fill={isMeasuredDepth(basis) ? CONTEXT_COLOR : "#ffffff"}
+              stroke={CONTEXT_COLOR}
+              strokeWidth={1}
+              onMouseEnter={() => setHover(p)}
+              onMouseLeave={() =>
+                setHover((h) => (h?.api10 === p.api10 ? null : h))
+              }
+            />
+            {isSuspectDepth(basis) && (
+              <SuspectCross cx={cx} cy={cy} r={CONTEXT_RADIUS} color={CONTEXT_COLOR} />
+            )}
+          </g>
+        );
+      })}
 
       {/* Cohort-membership halos — sky-blue disc under any well already
           in the active cohort, matching the map's cohort stick halo.
@@ -671,17 +687,21 @@ export function GunBarrel({
           : anyHover && !isHovered
             ? 0.4
             : 1;
+        const basis = p.tvdEstimated ? null : depthBasisOf(p.well);
+        const cx = xScale(sgn * p.offsetFt);
+        const cy = yScale(p.tvd);
         return (
+          <g key={p.api10} opacity={opacity}>
           <circle
-            key={p.api10}
-            cx={xScale(sgn * p.offsetFt)}
-            cy={yScale(p.tvd)}
+            cx={cx}
+            cy={cy}
             r={WELL_RADIUS}
             className="gun-barrel-well-circle"
-            fill={p.tvdEstimated ? "none" : color}
+            fill={isMeasuredDepth(basis) ? color : "#ffffff"}
+            fillOpacity={isMeasuredDepth(basis) ? 1 : 0.6}
             stroke={color}
             strokeWidth={isHovered ? 2.5 : 1.5}
-            opacity={opacity}
+            strokeDasharray={p.tvdEstimated ? "2 2" : undefined}
             style={{ cursor: "pointer" }}
             onClick={() => onToggle(p.api10)}
             onMouseEnter={() => {
@@ -693,6 +713,10 @@ export function GunBarrel({
               onHover?.(null);
             }}
           />
+          {isSuspectDepth(basis) && (
+            <SuspectCross cx={cx} cy={cy} r={WELL_RADIUS} color={color} />
+          )}
+          </g>
         );
       })}
 
@@ -803,7 +827,16 @@ export function GunBarrel({
         fontSize="13"
         fill="#374151"
       >
-        TVD (ft)
+        Landing TVD (ft): survey median, else header
+      </text>
+      <text
+        x={plotArea.x + 6}
+        y={plotArea.y + plotArea.h - 6}
+        fontSize="11"
+        fill="#6b7280"
+        pointerEvents="none"
+      >
+        ● survey median · ○ header TVD · ⊗ planned survey or round-100 header
       </text>
 
       {/* Rubber-band selection rectangle while dragging. */}
@@ -857,7 +890,7 @@ function GunBarrelTooltip({
   // to the left if it'd run off the chart's right edge. Same trick for
   // top/bottom so a circle near the y-axis edges doesn't push the box
   // off-screen.
-  const TT_WIDTH = scen.length ? 330 : 250;
+  const TT_WIDTH = 330; // wide enough for the depth-basis line
   const TT_HEIGHT = 112 + scen.length * 19;
   const placeLeft = x + WELL_RADIUS + 8 + TT_WIDTH > chartWidth;
   const placeAbove = y + TT_HEIGHT + 8 > chartHeight;
@@ -888,10 +921,11 @@ function GunBarrelTooltip({
       <text x={tx + 10} y={ty + 39} fontSize="13" fill="#374151">
         {w.formation_blueox ?? "—"}
         {w.formation ? ` (${w.formation})` : ""}
+        {w.formation_blueox_source ? ` · ${w.formation_blueox_source}` : ""}
       </text>
       <text x={tx + 10} y={ty + 58} fontSize="13" fill="#374151">
         TVD {Math.round(point.tvd).toLocaleString()} ft
-        {point.tvdEstimated ? " (estimated)" : ""}
+        {point.tvdEstimated ? " (estimated)" : depthBasisLabel(w)}
       </text>
       <text x={tx + 10} y={ty + 77} fontSize="13" fill="#374151">
         Lateral{" "}
@@ -985,4 +1019,39 @@ function niceStep(rough: number): number {
 
 function round(x: number): number {
   return Math.round(x * 1e6) / 1e6;
+}
+
+// " · survey median" etc. for the tooltip; when the plotted depth is the
+// survey median and the header differs, the header is shown beside it.
+function depthBasisLabel(w: WellDetailLite): string {
+  const basis = depthBasisOf(w);
+  if (!basis) return "";
+  const header =
+    w.lat_tvd_p50_ft != null && w.tvd_ft != null
+      ? `, header ${Math.round(w.tvd_ft).toLocaleString()}`
+      : "";
+  return ` · ${DEPTH_BASIS_LABEL[basis]}${header}`;
+}
+
+// The "not a drilled depth" mark: a small cross inside the open circle.
+function SuspectCross({
+  cx,
+  cy,
+  r,
+  color,
+}: {
+  cx: number;
+  cy: number;
+  r: number;
+  color: string;
+}) {
+  const d = r * 0.55;
+  return (
+    <path
+      d={`M${cx - d},${cy - d}L${cx + d},${cy + d}M${cx - d},${cy + d}L${cx + d},${cy - d}`}
+      stroke={color}
+      strokeWidth={1.25}
+      pointerEvents="none"
+    />
+  );
 }
