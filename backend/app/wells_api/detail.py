@@ -83,6 +83,14 @@ class WellDetailLite(BaseModel):
     # column as forecast-joined rows.
     proppant_lbs: float | None = None
     tvd_ft: float | None
+    # Depth for the gun-barrel. lat_tvd_p50_ft = median survey TVD along
+    # the lateral (the depth the warehouse tag rule judges on); tvd_ft is
+    # the vendor header. depth_basis says how far to trust the plotted
+    # depth: survey / header / header_round100 / planned (see depth_basis()).
+    lat_tvd_p50_ft: float | None = None
+    depth_basis: str | None = None
+    directional_survey_is_planned: bool | None = None
+    formation_blueox_source: str | None = None
     sh_lat: float | None
     sh_lon: float | None
     bh_lat: float | None
@@ -159,6 +167,26 @@ def wellsticks_geojson(
     return {"type": "FeatureCollection", "features": features}
 
 
+def depth_basis(
+    tvd_ft: float | None, lat_tvd_p50_ft: float | None, planned: bool | None
+) -> str | None:
+    """How far to trust a well's plotted depth (gun-barrel markers).
+
+    Mirrors the warehouse tag rule's evidence rule
+    (engineering_db box.tag_scoreboard.evidence_depth): a planned survey is
+    a pre-drill plan whatever depth it carries; a survey median is a
+    measured landing; a header TVD on an exact multiple of 100 ft is
+    usually a permit depth. None = no depth at all.
+    """
+    if tvd_ft is None and lat_tvd_p50_ft is None:
+        return None
+    if planned:
+        return "planned"
+    if lat_tvd_p50_ft is not None:
+        return "survey"
+    return "header_round100" if float(tvd_ft) % 100 == 0 else "header"  # type: ignore[arg-type]
+
+
 # Column list + row mapping shared by /details and /context so the two
 # WellDetailLite producers can't drift.
 _LITE_COLUMNS = (
@@ -171,6 +199,9 @@ _LITE_COLUMNS = (
     Well.lateral_ft,
     Well.proppant_lbs,
     Well.tvd_ft,
+    Well.lat_tvd_p50_ft,
+    Well.directional_survey_is_planned,
+    Well.formation_blueox_source,
     func.ST_Y(Well.sh_geom).label("sh_lat"),
     func.ST_X(Well.sh_geom).label("sh_lon"),
     func.ST_Y(Well.bh_geom).label("bh_lat"),
@@ -206,6 +237,10 @@ def _row_to_lite(r: Any) -> WellDetailLite:
         lateral_ft=float(r.lateral_ft) if r.lateral_ft is not None else None,
         proppant_lbs=float(r.proppant_lbs) if r.proppant_lbs is not None else None,
         tvd_ft=float(r.tvd_ft) if r.tvd_ft is not None else None,
+        lat_tvd_p50_ft=float(r.lat_tvd_p50_ft) if r.lat_tvd_p50_ft is not None else None,
+        depth_basis=depth_basis(r.tvd_ft, r.lat_tvd_p50_ft, r.directional_survey_is_planned),
+        directional_survey_is_planned=r.directional_survey_is_planned,
+        formation_blueox_source=r.formation_blueox_source,
         sh_lat=r.sh_lat,
         sh_lon=r.sh_lon,
         bh_lat=r.bh_lat,

@@ -131,13 +131,20 @@ class Well(Base):
     # none_as_null: Python None must land as SQL NULL, not JSON 'null' —
     # jsonb_each() on a JSON null raises, which would 500 every map tile
     # carrying a parent-bench filter (caught on the first dev sync).
-    scenario_bench_context: Mapped[dict[str, Any] | None] = mapped_column(
-        JSONB(none_as_null=True)
-    )
+    scenario_bench_context: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
 
     proppant_lbs: Mapped[float | None] = mapped_column(Float)
     fluid_bbl: Mapped[float | None] = mapped_column(Float)
     tvd_ft: Mapped[float | None] = mapped_column(Float)
+    # Survey depth and its trust flags (display only: the gun-barrel's
+    # depth axis). lat_tvd_p50_ft = median survey TVD along the lateral
+    # (warehouse curated.well_lateral_survey), NULL without a survey.
+    # A planned survey carries the pre-drill plan, not the drilled well.
+    lat_tvd_p50_ft: Mapped[float | None] = mapped_column(Float)
+    directional_survey_is_planned: Mapped[bool | None] = mapped_column(Boolean)
+    # Which source produced formation_blueox (novi / enverus /
+    # rule_step1 / rule_step3 / ratified_override).
+    formation_blueox_source: Mapped[str | None] = mapped_column(String(32))
     # Novi's 50-yr oil EUR (curated.wells_enriched.eur_50yr_oil_bbl).
     # Surfaced in the Review table as a benchmark against the app's own
     # autoforecast EUR. Pure passthrough — no app-side recompute. May be

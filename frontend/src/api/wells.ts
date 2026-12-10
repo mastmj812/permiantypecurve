@@ -137,6 +137,15 @@ export interface WellDetailLite {
   lateral_ft: number | null;
   proppant_lbs: number | null;
   tvd_ft: number | null;
+  // Gun-barrel depth: median survey TVD along the lateral (null without
+  // a survey), the trust class of the plotted depth, and the flags behind
+  // it. See components/gunBarrelDepth.ts.
+  lat_tvd_p50_ft?: number | null;
+  depth_basis?: string | null;
+  directional_survey_is_planned?: boolean | null;
+  // Which source produced formation_blueox (novi / enverus / rule_step1 /
+  // rule_step3 / ratified_override).
+  formation_blueox_source?: string | null;
   sh_lat: number | null;
   sh_lon: number | null;
   bh_lat: number | null;
