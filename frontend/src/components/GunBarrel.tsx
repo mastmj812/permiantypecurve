@@ -48,6 +48,9 @@ export interface GunBarrelProps {
   // the map paints on cohort sticks. Distinct from selectedApi10s
   // (staging intent). Empty/undefined outside the modal.
   cohortApi10s?: Set<string>;
+  // The well under review (tag review queue): ringed and labelled so it
+  // reads at once among its neighbours. Display only.
+  focusApi10?: string | null;
   onToggle: (api10: string) => void;
   // Rubber-band box select. Drag across empty chart background to select
   // the enclosed wells. mode: plain drag replaces the selection, Shift
@@ -292,6 +295,7 @@ export function GunBarrel({
   contextWells,
   selectedApi10s,
   cohortApi10s,
+  focusApi10 = null,
   onToggle,
   onBoxSelect,
   hoveredApi10 = null,
@@ -719,6 +723,36 @@ export function GunBarrel({
           </g>
         );
       })}
+
+      {/* The well under review: a dark ring and a label. */}
+      {focusApi10 &&
+        projected
+          .filter((p) => p.api10 === focusApi10)
+          .map((p) => {
+            const cx = xScale(sgn * p.offsetFt);
+            const cy = yScale(p.tvd);
+            return (
+              <g key={`focus-${p.api10}`} pointerEvents="none">
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={WELL_RADIUS + 6}
+                  fill="none"
+                  stroke="#0f172a"
+                  strokeWidth={2.5}
+                />
+                <text
+                  x={cx + WELL_RADIUS + 10}
+                  y={cy - WELL_RADIUS - 4}
+                  fontSize="12"
+                  fontWeight={700}
+                  fill="#0f172a"
+                >
+                  under review
+                </text>
+              </g>
+            );
+          })}
 
       {/* Parent context for the hovered well (dev scenario). */}
       {hover &&

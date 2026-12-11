@@ -14,9 +14,12 @@ import {
 } from "../api/wells";
 import { activeCohort, useCohortStore } from "../store/cohortStore";
 import { useMapStore } from "../store/mapStore";
+import { isReviewPicture } from "../store/tagReview";
+import { activeTagReviewItem, useTagReviewStore } from "../store/tagReviewStore";
 import { GunBarrel } from "./GunBarrel";
 import { InspectProductionCharts } from "./InspectProductionCharts";
 import { ReasonDialog } from "./ReasonDialog";
+import { TagReviewStrip } from "./TagReviewStrip";
 
 export interface InspectModalProps {
   api10s: string[];
@@ -85,6 +88,17 @@ export function InspectModal({ api10s, onClose }: InspectModalProps) {
   const [selected, setSelected] = useState<Set<string>>(
     () => new Set(api10s),
   );
+  // The tag review queue swaps the staged set while the modal stays open
+  // (next item): the checked set follows the new wells.
+  useEffect(() => {
+    setSelected(new Set(api10s));
+  }, [api10s]);
+
+  // Tag review: when the picture on screen is the open review item
+  // (subject first, then its neighbours), ring the subject and show the
+  // verdict strip. Any other staged set leaves the modal as it was.
+  const activeReview = useTagReviewStore(activeTagReviewItem);
+  const reviewItem = isReviewPicture(activeReview, api10s) ? activeReview : null;
 
   // Lifted hover state so the gun-barrel and the rate/cum charts stay
   // in lockstep: hovering a circle bolds the corresponding line (and
@@ -313,7 +327,9 @@ export function InspectModal({ api10s, onClose }: InspectModalProps) {
           onMouseDown={onDragHandleMouseDown}
         >
           <div className="inspect-modal-title">
-            Inspect — {totalCount} well{totalCount === 1 ? "" : "s"} from staging
+            {reviewItem
+              ? `Tag review — ${reviewItem.well_name ?? reviewItem.api10} + ${totalCount - 1} neighbour${totalCount === 2 ? "" : "s"}`
+              : `Inspect — ${totalCount} well${totalCount === 1 ? "" : "s"} from staging`}
             {cohort && (
               <span className="inspect-modal-subtitle">
                 → {cohort.name} ({cohort.api10s.length} in cohort)
@@ -329,6 +345,8 @@ export function InspectModal({ api10s, onClose }: InspectModalProps) {
             ✕
           </button>
         </div>
+
+        {reviewItem && <TagReviewStrip item={reviewItem} />}
 
         <div className="inspect-modal-body" ref={bodyRef}>
           {loading && (
@@ -351,6 +369,7 @@ export function InspectModal({ api10s, onClose }: InspectModalProps) {
                   contextWells={showContext ? contextWells : undefined}
                   selectedApi10s={selected}
                   cohortApi10s={cohortApi10s}
+                  focusApi10={reviewItem?.api10 ?? null}
                   hoveredApi10={hoveredApi10}
                   onHover={setHoveredApi10}
                   onToggle={toggle}

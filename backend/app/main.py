@@ -14,6 +14,7 @@ from app.api import (
     health,
     pdp,
     sync,
+    tag_review,
     type_curves,
 )
 from app.api.auth import get_current_user
@@ -80,3 +81,4 @@ app.include_router(deal_polygons.router, prefix="/api", dependencies=protected)
 app.include_router(deals.router, prefix="/api", dependencies=protected)
 app.include_router(deals.narvi_router, prefix="/api", dependencies=protected)
 app.include_router(pdp.router, prefix="/api", dependencies=protected)
+app.include_router(tag_review.router, prefix="/api", dependencies=protected)

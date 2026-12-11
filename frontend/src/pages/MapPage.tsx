@@ -4,10 +4,12 @@ import { BuildupDrawer } from "../components/BuildupDrawer";
 import { CohortBar } from "../components/CohortBar";
 import { InspectModal } from "../components/InspectModal";
 import { MapView } from "../components/MapView";
+import { TagReviewPanel } from "../components/TagReviewPanel";
 import { FilterPanel } from "../panels/FilterPanel";
 import { Legend } from "../panels/Legend";
 import { MapToolbar } from "../panels/MapToolbar";
 import { SummaryDrawer } from "../panels/SummaryDrawer";
+import { useTagReviewStore } from "../store/tagReviewStore";
 
 export function MapPage() {
   // Inspect modal is owned here so the cohort bar stays focused on
@@ -17,6 +19,7 @@ export function MapPage() {
   // payload — it reads the active cohort + filters itself).
   const [inspectApi10s, setInspectApi10s] = useState<string[] | null>(null);
   const [showBuildup, setShowBuildup] = useState(false);
+  const showTagReview = useTagReviewStore((s) => s.panelOpen);
 
   useEffect(() => {
     function onOpen(e: Event) {
@@ -47,6 +50,7 @@ export function MapPage() {
           <MapToolbar />
           <MapView />
           <Legend />
+          {showTagReview && <TagReviewPanel />}
           {showBuildup && (
             <BuildupDrawer onClose={() => setShowBuildup(false)} />
           )}
