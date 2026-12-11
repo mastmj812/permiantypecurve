@@ -12,6 +12,7 @@ from app.db.models.pdp import PdpForecast, VdrDailyProduction
 from app.db.models.pdp_monthly import PdpMonthlyForecast
 from app.db.models.production_monthly import ProductionMonthly
 from app.db.models.sync_state import SyncEntity, SyncJob, SyncJobStatus, SyncWatermark
+from app.db.models.tag_review import TagReviewItem
 from app.db.models.type_curves import AlignmentMethod, NormalizationBasis, TypeCurve
 from app.db.models.users import User
 from app.db.models.wells import Well, WellStatus
@@ -35,6 +36,7 @@ __all__ = [
     "SyncJob",
     "SyncJobStatus",
     "SyncWatermark",
+    "TagReviewItem",
     "TypeCurve",
     "User",
     "VdrDailyProduction",

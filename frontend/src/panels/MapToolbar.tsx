@@ -3,6 +3,7 @@ import { useState } from "react";
 import { DealPolygonsModal } from "../components/DealPolygonsModal";
 import { NarviSticksModal } from "../components/NarviSticksModal";
 import { useMapStore, type DrawMode } from "../store/mapStore";
+import { useTagReviewStore } from "../store/tagReviewStore";
 
 const MODES: { mode: DrawMode; label: string; hint: string }[] = [
   { mode: "off", label: "pan", hint: "Pan and zoom the map (default)" },
@@ -29,6 +30,8 @@ export function MapToolbar() {
   const setShowNarviSticks = useMapStore((s) => s.setShowNarviSticks);
   const narviDealIds = useMapStore((s) => s.narviDealIds);
   const narviSticks = useMapStore((s) => s.narviSticks);
+  const tagReviewOpen = useTagReviewStore((s) => s.panelOpen);
+  const setTagReviewOpen = useTagReviewStore((s) => s.setPanelOpen);
   const [dealModalOpen, setDealModalOpen] = useState(false);
   const [narviModalOpen, setNarviModalOpen] = useState(false);
 
@@ -152,6 +155,16 @@ export function MapToolbar() {
           title="Pick a narvi deal and toggle its benches"
         >
           Planned…
+        </button>
+      </div>
+      <div className="toolbar-group">
+        <button
+          type="button"
+          className={`tb-btn ${tagReviewOpen ? "tb-active" : ""}`}
+          onClick={() => setTagReviewOpen(!tagReviewOpen)}
+          title="Review queue of wells whose bench tag disagrees with their neighbours (verdicts only; no tag changes here)"
+        >
+          Tag review
         </button>
       </div>
       {dealModalOpen && (
