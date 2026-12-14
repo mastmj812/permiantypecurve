@@ -74,6 +74,7 @@ describe("tag review helpers", () => {
   it("labels a verdict by what it does to the tag", () => {
     expect(verdictLabel(item(1, { verdict: "agree" }))).toBe("agree: AVA_0");
     expect(verdictLabel(item(1, { verdict: "reject" }))).toBe("reject: stays OTHER");
+    expect(verdictLabel(item(1, { verdict: "reject", proposed: null }))).toBe("stays OTHER");
     expect(verdictLabel(item(1, { verdict: "bench", verdict_bench: "WCC" }))).toBe("WCC");
     expect(verdictLabel(item(1, { verdict: "suspect_tvd" }))).toBe("suspect TVD");
     expect(verdictLabel(item(1))).toBe("");

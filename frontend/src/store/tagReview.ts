@@ -48,7 +48,9 @@ export function verdictLabel(item: TagReviewItem): string {
     case "agree":
       return `agree: ${item.proposed ?? "?"}`;
     case "reject":
-      return `reject: stays ${item.current_tag ?? "?"}`;
+      return item.proposed
+        ? `reject: stays ${item.current_tag ?? "?"}`
+        : `stays ${item.current_tag ?? "?"}`;
     case "bench":
       return item.verdict_bench ?? "bench";
     case "suspect_tvd":

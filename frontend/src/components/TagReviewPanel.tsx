@@ -165,7 +165,7 @@ export function TagReviewPanel() {
               <span className="tag-review-well">
                 <span className="tag-review-name">{i.well_name ?? i.api10}</span>
                 <span className="muted">
-                  {i.county ?? "?"} · {i.current_tag ?? "?"} → {i.proposed ?? "?"}
+                  {i.county ?? "?"} · {i.current_tag ?? "?"} → {i.proposed ?? "no proposal"}
                   {i.delta_ft != null ? ` · ${Math.round(i.delta_ft)} ft off band` : ""}
                   {i.witnesses != null ? ` · ${i.witnesses} wells` : ""}
                 </span>

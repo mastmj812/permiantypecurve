@@ -2087,3 +2087,4 @@ input[type="date"], input[type="number"], input[type="search"] {
   gap: 6px;
   margin-left: auto;
 }
+.tag-review-strip-hint { color: #b45309; font-weight: 600; }

@@ -48,13 +48,29 @@ export function TagReviewStrip({ item }: { item: TagReviewItem }) {
         </strong>
         <span className="tag-review-strip-name">{item.well_name ?? item.api10}</span>
         <span>
-          {item.county ?? "?"} · today <b>{item.current_tag ?? "?"}</b> → proposed{" "}
-          <b>{item.proposed ?? "?"}</b>
+          {item.county ?? "?"} · today <b>{item.current_tag ?? "?"}</b>
+          {item.proposed ? (
+            <>
+              {" "}→ proposed <b>{item.proposed}</b>
+            </>
+          ) : (
+            <> · no bench proposed</>
+          )}
         </span>
-        <span title="Depth judged (survey lateral median where one exists, else header) against the median depth of the proposed bench's neighbours within 1.5 mi">
-          {ft(item.depth_ft)} ({item.depth_source === "tvd_ft" ? "header" : (item.depth_source ?? "?")}),{" "}
-          {ft(item.delta_ft)} from the {item.proposed ?? "?"} median of {item.witnesses ?? "?"} wells
+        <span title="Depth judged (survey lateral median where one exists, else header). Where the proposal comes from a local band, also the distance to the median depth of that bench's neighbours.">
+          {ft(item.depth_ft)} ({item.depth_source === "tvd_ft" ? "header" : (item.depth_source ?? "?")})
+          {item.proposed && item.delta_ft != null
+            ? `, ${ft(item.delta_ft)} from the ${item.proposed} median of ${item.witnesses ?? "?"} wells`
+            : item.proposed
+              ? ", proposed from depth, no local band"
+              : ""}
         </span>
+        {!item.proposed && (
+          <span className="tag-review-strip-hint">
+            Nothing to agree with: keep {item.current_tag ?? "today's tag"}, or type a bench and
+            press Set bench.
+          </span>
+        )}
         {item.runner_up && (
           <span title="The next nearest bench band and how much farther it sits">
             next nearest {item.runner_up}, {ft(item.margin_ft)} farther
@@ -67,23 +83,29 @@ export function TagReviewStrip({ item }: { item: TagReviewItem }) {
         )}
       </div>
       <div className="tag-review-strip-actions">
-        <button
-          type="button"
-          className="tb-btn tag-review-agree"
-          disabled={saving || !item.proposed}
-          onClick={() => void decide({ verdict: "agree", note }, true)}
-          title={`Record ${item.proposed ?? "the proposed bench"} for this well`}
-        >
-          Agree: {item.proposed ?? "?"}
-        </button>
+        {item.proposed && (
+          <button
+            type="button"
+            className="tb-btn tag-review-agree"
+            disabled={saving}
+            onClick={() => void decide({ verdict: "agree", note }, true)}
+            title={`Record ${item.proposed} for this well`}
+          >
+            Agree: {item.proposed}
+          </button>
+        )}
         <button
           type="button"
           className="tb-btn"
           disabled={saving}
           onClick={() => void decide({ verdict: "reject", note }, true)}
-          title={`Keep ${item.current_tag ?? "today's tag"}`}
+          title={
+            item.proposed
+              ? `Reject ${item.proposed}: the well keeps ${item.current_tag ?? "today's tag"}`
+              : `Record that the well keeps ${item.current_tag ?? "today's tag"}`
+          }
         >
-          Reject
+          {item.proposed ? "Reject" : `Keep ${item.current_tag ?? "tag"}`}
         </button>
         <input
           type="text"
@@ -106,7 +128,11 @@ export function TagReviewStrip({ item }: { item: TagReviewItem }) {
           onClick={() =>
             void decide({ verdict: "bench", verdict_bench: benchCode, note }, true)
           }
-          title="Record a bench of your own for this well"
+          title={
+            benchOk
+              ? "Record a bench of your own for this well"
+              : "Type a bench code in the box first, for example WCB_2"
+          }
         >
           Set bench
         </button>
