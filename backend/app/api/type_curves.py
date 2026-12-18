@@ -38,7 +38,7 @@ from app.db.models import (
     Well,
 )
 from app.db.session import get_session
-from app.exports.buildup import buildup_csv
+from app.exports.buildup import buildup_csv, roster_api10s
 from app.type_curves.aggregate import (
     PERCENTILE_KEYS,
     aggregate,
@@ -70,6 +70,7 @@ from app.type_curves.ratio_mode import (
 )
 from app.type_curves.reason_codes import validate_code
 from app.type_curves.risking import apply_risking, is_risked, normalize_multipliers
+from app.type_curves.scenario_facts import load_scenario_facts
 from app.type_curves.universe import compute_universe, polygon_area_sq_mi
 
 # Forecast-aggregation horizon. 50 years × 12 months. Picks up the same
@@ -2324,7 +2325,11 @@ def export_type_curve(
         zf.writestr("metadata.csv", _metadata_csv(tc, series))
         # Type-well build-up: universe → coded culls → final cohort.
         # Degrades to an included-only roster on pre-provenance curves.
-        zf.writestr("buildup.csv", buildup_csv(tc))
+        # Its parent / child columns read the wells table as synced.
+        zf.writestr(
+            "buildup.csv",
+            buildup_csv(tc, load_scenario_facts(session, roster_api10s(tc))),
+        )
 
     safe_name = "".join(c if c.isalnum() else "_" for c in tc.name)[:64] or "type_curve"
     return Response(

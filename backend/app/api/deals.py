@@ -106,7 +106,7 @@ from app.exports.blueox_notify import (
     draft_body,
     summarize_export,
 )
-from app.exports.buildup import funnel_tables, write_buildup_sheet
+from app.exports.buildup import funnel_tables, roster_api10s, write_buildup_sheet
 from app.exports.dossier import (
     CohortTableInput,
     ComparisonSlideInput,
@@ -152,6 +152,7 @@ from app.pdp.export import PdpExportError
 from app.pdp.service import PdpConfigError
 from app.type_curves.aggregate import PERCENTILE_KEYS
 from app.type_curves.risking import apply_risking, is_risked, normalize_multipliers
+from app.type_curves.scenario_facts import load_scenario_facts
 from app.warehouse_client.intel_forecast import (
     REP_LATERAL_TOL,
     REP_LOW_N,
@@ -619,8 +620,14 @@ def _build_workbook(deal: Deal, curves: list[TypeCurve], session: Session | None
         # with reasons → final cohort. Reads only tc.provenance /
         # included_api10s, so the workbook stays pure with session=None;
         # pre-provenance curves render the "not recorded" degraded form.
+        # The parent / child columns are the one live read (the wells
+        # table as synced); with session=None they are blank and the
+        # sheet header says so.
         buildup_ws = wb.create_sheet(f"{slug} — buildup")
-        write_buildup_sheet(buildup_ws, tc)
+        scenario = (
+            load_scenario_facts(session, roster_api10s(tc)) if session is not None else None
+        )
+        write_buildup_sheet(buildup_ws, tc, scenario)
 
     buf = io.BytesIO()
     wb.save(buf)
