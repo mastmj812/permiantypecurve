@@ -15,6 +15,7 @@ from app.exports.buildup import (
     ROSTER_HEADERS,
     ROSTER_HEADERS_FULL,
     SCENARIO_HEADERS,
+    STREAM_HEADERS,
     buildup_csv,
     roster_api10s,
     write_buildup_sheet,
@@ -142,7 +143,10 @@ def test_well_absent_from_the_scenario_view_has_no_facts() -> None:
 
 def test_original_columns_keep_their_positions() -> None:
     assert ROSTER_HEADERS_FULL[: len(ROSTER_HEADERS)] == ROSTER_HEADERS
-    assert ROSTER_HEADERS_FULL[len(ROSTER_HEADERS) :] == SCENARIO_HEADERS
+    n = len(ROSTER_HEADERS) + len(SCENARIO_HEADERS)
+    assert ROSTER_HEADERS_FULL[len(ROSTER_HEADERS) : n] == SCENARIO_HEADERS
+    # per-stream membership columns come last, after the scenario columns
+    assert ROSTER_HEADERS_FULL[n:] == STREAM_HEADERS == ["gas_used", "water_used", "stream_switch_reason"]
 
 
 def test_roster_api10s_covers_universe_and_outside_additions() -> None:

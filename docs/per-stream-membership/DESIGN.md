@@ -272,3 +272,21 @@ Step 1 is code: `backend/app/type_curves/stream_membership.py` (the rules, pure)
 - **Wells page.** The stream-only chips are replaced by a table: which stream the well feeds, header columns, water data badge, water / oil 1-24, miles from the nearest cohort well in map view (0 = the laterals cross in plan), and remove. A well with no oil forecast is badged "no forecast" (it does not count toward the ratio until forecast) and a button forecasts those wells, the same explicit step as for cohort wells. A well missing from the local wells table is badged "unknown well".
 - **Backend.** `GET /type-curves/{id}/stream-only-wells` (read-only): headers, the forecast flag and the distance (PostGIS geography, stick to stick, surface point where a stick is missing; bound parameters).
 - **Not built:** a "suggest" button that proposes measured-water wells by BOX's ladder (section 9.3, deferred by design). The Type Curve page's own water chip is still the whole cohort's.
+
+## 19. Step 4 as built (2026-12-28)
+
+What each export now says. A curve with nothing switched exports exactly as before in every case except the roster's three new trailing columns.
+
+- **Build-up roster** (deal workbook sheet and per-curve CSV): three columns appended after the parent / child columns, `gas_used`, `water_used`, `stream_switch_reason`. Cohort wells read yes / no with the reason in words; culled wells are blank. Wells that feed one stream only are listed after the roster with the disposition "water only (outside the cohort; teaches the ratio)". A header line gives the count per switched stream. The waterfall is unchanged: a switch is not a cull.
+- **Curve metadata** (deal workbook sheet and `metadata.csv`): on a curve with switched wells, per stream: the count, where the list came from (engineer or deal-intake handoff), the wells switched off with reasons, and the stream-only wells.
+- **Blue Ox drop, both formats** (ledger §16):
+  - **New optional manifest key `zone_stream_wells[<zone>]`**, declared only where an engineer switched wells by hand. Example: `water (Arps) fed by 10 of 12 cohort wells; off: 2 water tied to gas`. Reasons are counted by class; a free-text note is not repeated.
+  - **Section 10 proposed reusing `zone_water_basis` for Arps water. Not done.** The ledger defines that key as "declared only on ratio-water zones", so its presence means ratio water; putting Arps text in it would change what the key means. `zone_water_basis` and the gpkg's `curve_catalog.water_basis` keep their present meaning and values.
+  - **One correction to `zone_water_basis`:** when the water wells of a ratio-water zone have been edited by hand, the text no longer repeats the deal-intake stamp (source, reach, tier). It reads "WOR fitted on N wells chosen by the engineer; water tier not stated". Before this, an edited cohort would still have been declared "measured wells, 7.5 mi; tier VALIDATED".
+  - A deal-intake curve whose handoff cohort is untouched declares nothing new and its `zone_water_basis` is unchanged.
+- **Not built:** the dossier slides and the PowerPoint do not state per-stream well counts. The count sits in a narrow table cell there and needs a layout decision.
+
+### Evidence
+
+- Backend suite 826 passed (9 new export tests); no new mypy errors on the touched files.
+- Read-only on the local database, all 214 curves: the drop's water-basis text is identical for every curve, no curve gains `zone_stream_wells` (none has been switched by hand), and no unswitched curve's metadata gains a line.

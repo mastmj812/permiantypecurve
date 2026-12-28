@@ -272,6 +272,10 @@ class ZoneData:
     # Ratio-mode water (ledger §14): how the P50 water was built, declared in the
     # manifest as zone_water_basis[<zone>]. None = Arps water (legacy, nothing declared).
     water_basis: str | None = None
+    # Per-stream well membership (ledger §16): which wells fed this zone's gas / water where an
+    # engineer switched wells by hand, declared in the manifest as zone_stream_wells[<zone>].
+    # None = nothing switched by hand (nothing declared; legacy drops byte-identical).
+    stream_wells: str | None = None
 
 
 @dataclass(frozen=True)
@@ -385,15 +389,32 @@ def refused_ratio_streams(series: Mapping[str, Any] | None) -> list[str]:
     return [s for s in ratio_mode_streams(series) if s not in RATIO_STREAMS_ACCEPTED]
 
 
-def water_basis_text(series: Mapping[str, Any] | None, filter_spec: Mapping[str, Any] | None) -> str | None:
+def water_basis_text(
+    series: Mapping[str, Any] | None,
+    filter_spec: Mapping[str, Any] | None,
+    stream_membership: Mapping[str, Any] | None = None,
+) -> str | None:
     """The manifest's zone_water_basis value for a ratio-mode water stream (None = Arps water, nothing declared).
-    Method + the cohort it was fitted on + the tier deal-intake stamped (filter_spec.dealintake.water)."""
+    Method + the cohort it was fitted on + the tier deal-intake stamped (filter_spec.dealintake.water).
+
+    When an engineer has edited the water wells by hand (per-stream membership, block ``source = manual``), the
+    deal-intake stamp no longer describes the cohort: the source, reach and tier it recorded are NOT repeated. The
+    text then says the wells were chosen by the engineer and that no tier is stated."""
     if "water" not in ratio_mode_streams(series):
         return None
     fitted = (((series or {}).get("streams") or {}).get("water") or {}).get("fitted") or {}
     rc = fitted.get("ratio_cohort") or {}
     rec = (((filter_spec or {}).get("dealintake") or {}).get("water")) or {}
     parts = ["ratio_vs_cum_oil: P50 water = WOR(cum oil) x this zone's P50 oil"]
+    if ((stream_membership or {}).get("water") or {}).get("source") == "manual":
+        n = rc.get("n_wells")
+        parts.append(
+            f"WOR fitted on {n} wells chosen by the engineer"
+            if n is not None
+            else "WOR fitted on wells chosen by the engineer"
+        )
+        parts.append("water tier not stated")
+        return "; ".join(parts)
     if rc:
         src = rec.get("source") or "separate cohort"
         reach = f", {rec['radius_mi']:g} mi" if rec.get("radius_mi") is not None else ""
@@ -1472,6 +1493,11 @@ def _write_manifest(ws: Any, data: BlueOxExportData) -> None:
     for z in data.zones:
         if z.water_basis:
             block_a.append((f"zone_water_basis[{z.zone_name}]", z.water_basis))
+    # Zones where an engineer switched wells per stream declare which wells fed gas / water
+    # (ledger §16, optional key — absent otherwise, so legacy drops are byte-identical).
+    for z in data.zones:
+        if z.stream_wells:
+            block_a.append((f"zone_stream_wells[{z.zone_name}]", z.stream_wells))
     block_a.append(
         (
             "inventory_category_basis",

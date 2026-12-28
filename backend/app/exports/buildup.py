@@ -29,6 +29,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from app.db.models import TypeCurve
+from app.type_curves import stream_membership as sm
 from app.type_curves.buildup import (
     STAGE_DESCRIPTIONS,
     Buildup,
@@ -69,7 +70,11 @@ SCENARIO_HEADERS = [
     "same_bench_children",
     "child_count_censored",
 ]
-ROSTER_HEADERS_FULL = ROSTER_HEADERS + SCENARIO_HEADERS
+# Per-stream membership (app/type_curves/stream_membership.py): whether each
+# cohort well feeds the curve's gas / water, and why not. Appended after the
+# scenario columns so every earlier position holds. Blank on culled rows.
+STREAM_HEADERS = ["gas_used", "water_used", "stream_switch_reason"]
+ROSTER_HEADERS_FULL = ROSTER_HEADERS + SCENARIO_HEADERS + STREAM_HEADERS
 
 SCENARIO_NOTE_LIVE = (
     "at each well's own first production, from curated.dev_scenario as of "
@@ -115,14 +120,45 @@ def _scenario_values(f: ScenarioFacts | None) -> list[Any]:
     ]
 
 
-def _out_of_universe_values(api10: str, scenario: ScenarioMap | None) -> list[Any]:
+def _out_of_universe_values(
+    api10: str, scenario: ScenarioMap | None, membership: Mapping[str, Any] | None = None
+) -> list[Any]:
     row: list[Any] = [None] * len(ROSTER_HEADERS)
     row[0] = api10
     row[ROSTER_HEADERS.index("disposition")] = "added outside AOI/universe"
-    return row + _scenario_values((scenario or {}).get(api10))
+    return [
+        *row,
+        *_scenario_values((scenario or {}).get(api10)),
+        *sm.roster_cells(membership, api10, in_cohort=True),
+    ]
 
 
-def _roster_values(r: BuildupRow, scenario: ScenarioMap | None = None) -> list[Any]:
+def _stream_only_values(api10: str, streams: list[str]) -> list[Any]:
+    """A well outside the cohort that feeds one stream only: not a cull and not a cohort well."""
+    row: list[Any] = [None] * len(ROSTER_HEADERS_FULL)
+    row[0] = api10
+    row[ROSTER_HEADERS.index("disposition")] = (
+        f"{' + '.join(streams)} only (outside the cohort; teaches the ratio)"
+    )
+    for st in sm.STREAMS:
+        row[ROSTER_HEADERS_FULL.index(f"{st}_used")] = "yes" if st in streams else "no"
+    return row
+
+
+def _stream_only_rows(tc: TypeCurve) -> list[list[Any]]:
+    mem = tc.stream_membership or {}
+    by_well: dict[str, list[str]] = {}
+    for st in sm.STREAMS:
+        for a in sm.extras(mem, st):
+            by_well.setdefault(a, []).append(st)
+    return [_stream_only_values(a, sts) for a, sts in by_well.items()]
+
+
+def _roster_values(
+    r: BuildupRow,
+    scenario: ScenarioMap | None = None,
+    membership: Mapping[str, Any] | None = None,
+) -> list[Any]:
     disposition = r.annotation if r.annotation else r.disposition
     # Class disclosure: 2800.0 is Novi's no-neighbor cap, not a measured
     # distance, and NULL is "absent from WellSpacing" rather than zero.
@@ -145,6 +181,7 @@ def _roster_values(r: BuildupRow, scenario: ScenarioMap | None = None) -> list[A
         reason_label(r.reason_code),
         r.note,
         *_scenario_values((scenario or {}).get(r.api10)),
+        *sm.roster_cells(membership, r.api10, in_cohort=r.disposition == "included"),
     ]
 
 
@@ -191,6 +228,12 @@ def _header_block(
             SCENARIO_NOTE_LIVE if scenario is not None else SCENARIO_NOTE_ABSENT,
         )
     )
+    mem = tc.stream_membership or {}
+    included = list(tc.included_api10s or [])
+    for stream in sm.STREAMS:
+        txt = sm.wells_text(mem, included, stream)
+        if txt is not None:
+            lines.append((f"{stream}_wells", f"{txt} (gas_used / water_used columns; a switch is not a cull)"))
     for note in b.notes:
         lines.append(("note", note))
     return lines
@@ -253,10 +296,13 @@ def write_buildup_sheet(ws: Any, tc: TypeCurve, scenario: ScenarioMap | None = N
 
     # -- section 3: roster -------------------------------------------
     append_bold(ROSTER_HEADERS_FULL)
+    mem = tc.stream_membership or {}
     for r in _sorted_roster(b):
-        ws.append(_roster_values(r, scenario))
+        ws.append(_roster_values(r, scenario, mem))
     for api10 in b.out_of_universe_included:
-        ws.append(_out_of_universe_values(api10, scenario))
+        ws.append(_out_of_universe_values(api10, scenario, mem))
+    for row in _stream_only_rows(tc):
+        ws.append(row)
 
     ws.column_dimensions["A"].width = 20
     ws.column_dimensions["B"].width = 42
@@ -283,10 +329,13 @@ def buildup_csv(tc: TypeCurve, scenario: ScenarioMap | None = None) -> str:
             w.writerow([f"# {row[0]}", *row[1:]])
 
     w.writerow(ROSTER_HEADERS_FULL)
+    mem = tc.stream_membership or {}
     for r in _sorted_roster(b):
-        w.writerow(_roster_values(r, scenario))
+        w.writerow(_roster_values(r, scenario, mem))
     for api10 in b.out_of_universe_included:
-        w.writerow(_out_of_universe_values(api10, scenario))
+        w.writerow(_out_of_universe_values(api10, scenario, mem))
+    for row in _stream_only_rows(tc):
+        w.writerow(row)
     return buf.getvalue()
 
 
