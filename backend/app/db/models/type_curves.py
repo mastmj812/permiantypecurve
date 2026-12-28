@@ -101,6 +101,19 @@ class TypeCurve(Base):
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
 
+    # Per-stream well membership (app/type_curves/stream_membership.py;
+    # docs/per-stream-membership/DESIGN.md). Gas / water only:
+    #   {stream: {"excluded": {api10: {code, note, at}},   # cohort wells that do NOT feed the stream
+    #             "extra":    {api10: {at}},               # wells outside the cohort that feed it only
+    #             "source":   "manual" | "ratio_cohort"}}
+    # {} = every cohort well feeds every stream. Written only by an
+    # engineer's request (manual only: nothing is ever switched off by
+    # a rule). Editing it flips ``is_stale``; ``series`` changes on
+    # reaggregate. Rides version saves and cohort edits (see the module).
+    stream_membership: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+
     # Type-well build-up provenance — the RAW funnel inputs recorded at
     # save time; the cull waterfall is derived read-side from these
     # (app/type_curves/buildup.py), never stored. Shape (version 2):

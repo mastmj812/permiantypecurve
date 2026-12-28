@@ -39,6 +39,7 @@ from app.db.models import (
 )
 from app.db.session import get_session
 from app.exports.buildup import buildup_csv, roster_api10s
+from app.type_curves import stream_membership as sm
 from app.type_curves.aggregate import (
     PERCENTILE_KEYS,
     aggregate,
@@ -107,6 +108,10 @@ class ComputeRequest(BaseModel):
     # MEASURED-water wells only — engineering_db D107). Forecast = that ratio x the TC's
     # own oil. Omitted = the ratio is fitted on the TC cohort (unchanged behaviour).
     ratio_cohorts: dict[str, list[str]] | None = None
+    # Per-stream well membership (app.type_curves.stream_membership): cohort wells switched
+    # off for gas / water, and gas- / water-only wells. Omitted or {} = every cohort well
+    # feeds every stream. Lets a preview show a switch before it is saved.
+    stream_membership: dict[str, Any] | None = None
 
 
 class ComputeResponse(BaseModel):
@@ -239,6 +244,10 @@ class SaveRequest(BaseModel):
     # Separate ratio cohorts (see ComputeRequest.ratio_cohorts). On the versions endpoint
     # None inherits the parent's saved cohorts (when the stream stays ratio-mode).
     ratio_cohorts: dict[str, list[str]] | None = None
+    # Per-stream well membership (see ComputeRequest.stream_membership). On the versions
+    # endpoint None inherits the parent's, carried onto the new cohort
+    # (stream_membership.rebase) -- never silently reset.
+    stream_membership: dict[str, Any] | None = None
 
 
 class BuildupPreviewRequest(BaseModel):
@@ -360,6 +369,10 @@ class TypeCurveRow(BaseModel):
     # Build-up provenance (raw funnel inputs; see db model docstring).
     # {} = not recorded. Read-only for the frontend.
     provenance: dict[str, Any] = Field(default_factory=dict)
+    # Per-stream well membership (gas / water switches + stream-only wells);
+    # {} = every cohort well feeds every stream. Edited through
+    # PATCH /{id}/stream-membership only.
+    stream_membership: dict[str, Any] = Field(default_factory=dict)
 
     @classmethod
     def from_orm_row(cls, tc: TypeCurve) -> TypeCurveRow:
@@ -378,6 +391,7 @@ class TypeCurveRow(BaseModel):
             is_stale=bool(tc.is_stale),
             risk_multipliers=dict(tc.risk_multipliers or {}),
             provenance=dict(tc.provenance or {}),
+            stream_membership=dict(tc.stream_membership or {}),
         )
 
 
@@ -448,6 +462,11 @@ class WorkspaceWell(BaseModel):
     oil: WorkspaceStream
     gas: WorkspaceStream
     water: WorkspaceStream
+    # Whether this cohort well feeds the curve's gas / water (per-stream
+    # membership). False = switched off by an engineer; the well still
+    # feeds oil and the other stream.
+    gas_used: bool = True
+    water_used: bool = True
 
 
 class OverrideWriteRequest(BaseModel):
@@ -488,6 +507,24 @@ class MembershipPatch(BaseModel):
     # the API so existing callers (deal-intake skill, scripts) keep
     # working; absent → recorded as code "other". UI always sends one.
     remove_reason: ExclusionEntryIn | None = None
+
+
+class StreamMembershipPatch(BaseModel):
+    """Body for PATCH /type-curves/{id}/stream-membership: one engineer edit on one stream.
+
+    ``exclude`` / ``include`` switch cohort wells off / back on for the stream. ``add_extra`` /
+    ``remove_extra`` manage wells outside the cohort that feed the stream only (ratio mode only).
+    One reason covers the whole ``exclude`` list. Nothing here is ever applied by a rule: the
+    caller names every well.
+    """
+
+    stream: Literal["gas", "water"]
+    exclude: list[str] = Field(default_factory=list, max_length=500)
+    include: list[str] = Field(default_factory=list, max_length=500)
+    add_extra: list[str] = Field(default_factory=list, max_length=500)
+    remove_extra: list[str] = Field(default_factory=list, max_length=500)
+    code: str = "other"
+    note: str | None = Field(default=None, max_length=500)
 
 
 class PatchRequest(BaseModel):
@@ -624,7 +661,7 @@ def _compute(
     n_months: int | None,
     tc: TypeCurve | None = None,
     stream_modes: dict[str, str] | None = None,
-    ratio_cohorts: dict[str, list[str]] | None = None,
+    stream_membership: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the persisted ``series`` JSONB.
 
@@ -645,10 +682,32 @@ def _compute(
     TC row doesn't exist yet → no overrides). The forecast aggregator
     resolves to globals in that case. On re-aggregation ``tc`` is the
     persisted row and overrides flow through.
+
+    ``stream_membership`` (app.type_curves.stream_membership; already
+    validated by the caller) says which cohort wells feed gas / water:
+
+      * an ARPS-mode stream with switched-off wells: those wells are
+        blanked for that stream in BOTH aggregations, and the stream's
+        peak_ramp anchor is the median over the stream's own members.
+        Fewer than MIN_MEMBERS contributing wells -> 422 (never a silent
+        fall-back to the whole cohort).
+      * a RATIO-mode stream with its own well list (switched wells,
+        stream-only wells, or a ratio cohort): the ratio is fitted on
+        that list's own oil and own stream, then applied to the curve's
+        oil (``_ratio_on_cohort``). Its bands / percentiles stay the
+        curve cohort's, as they always have for a ratio cohort.
+
+    ``{}`` / None = every cohort well feeds every stream: the output is
+    the same as before this argument existed.
     """
     validated_alignment = _validate_alignment(alignment)
     validated_basis = _validate_basis(basis)
     resolver_tc = tc if tc is not None else _empty_tc_for_resolver()
+    membership = stream_membership or {}
+    modes = stream_modes or {}
+    arps_switched = [
+        st for st in sm.STREAMS if sm.excluded(membership, st) and modes.get(st) != "ratio"
+    ]
 
     # peak_ramp: compute the common peak index M (per stream) ONCE and
     # hand the same dict to both loaders so the forecast bands and the
@@ -658,6 +717,13 @@ def _compute(
         if validated_alignment == "peak_ramp"
         else None
     )
+    if anchors is not None:
+        # Rule 5 with per-stream membership: a switched stream is anchored on the
+        # median peak of ITS members; the same dict still goes to both loaders.
+        for st in arps_switched:
+            anchors[st] = cohort_ramp_anchors(
+                session, resolver_tc, sm.members(membership, api10s, st)
+            )[st]
 
     # --- canonical forecast-based aggregation ---
     forecast_wells = load_wells_with_forecast(
@@ -676,6 +742,17 @@ def _compute(
                 "(first_prod_date required for first_prod_month alignment)"
             ),
         )
+    forecast_wells = sm.mask_wells(forecast_wells, membership, arps_switched)
+    for st in arps_switched:
+        n_feed = sm.n_with_stream(forecast_wells, st)
+        if n_feed < sm.MIN_MEMBERS:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"{st}: {n_feed} of {len(forecast_wells)} cohort wells feed it after the per-stream "
+                    f"switches; need >= {sm.MIN_MEMBERS}. Switch more wells back on for {st}"
+                ),
+            )
     agg = aggregate(
         forecast_wells,
         normalization_basis=validated_basis,
@@ -735,7 +812,8 @@ def _compute(
     # percentiles / n_wells semantics are untouched (the aggregation
     # itself is unchanged); fitted_per_percentile keeps the independent
     # Arps fits as diagnostics.
-    for stream_name, mode in (stream_modes or {}).items():
+    ratio_cohorts: dict[str, list[str]] = {}
+    for stream_name, mode in modes.items():
         if mode != "ratio":
             continue
         oil_fitted = fitted_streams["oil"].fitted
@@ -744,8 +822,13 @@ def _compute(
                 status_code=422,
                 detail=f"ratio-mode {stream_name} needs a fitted oil stream — none available",
             )
-        cohort = (ratio_cohorts or {}).get(stream_name)
-        if cohort:
+        cohort = (
+            sm.members(membership, api10s, stream_name)
+            if sm.has_block(membership, stream_name)
+            else None
+        )
+        if cohort is not None:  # an EMPTY list still goes to the cohort path, which refuses it (422)
+            ratio_cohorts[stream_name] = cohort
             fitted_ratio = _ratio_on_cohort(
                 session, resolver_tc, cohort, stream_name,
                 basis=validated_basis, alignment=validated_alignment,
@@ -772,10 +855,17 @@ def _compute(
             st: {"api10s": list(ids), "n_wells": payload["streams"][st]["fitted"]["ratio_cohort"]["n_wells"]}
             for st, ids in ratio_cohorts.items()
         }
+    if membership:
+        # As-computed counts per switched stream (the column holds the wells and reasons).
+        payload["stream_members"] = {
+            st: sm.counts(membership, api10s, st) for st in sm.STREAMS if sm.has_block(membership, st)
+        }
 
     # --- empirical observed-only aggregation ---
-    observed_wells = load_well_series(
-        session, api10s, alignment=validated_alignment, ramp_anchors=anchors
+    observed_wells = sm.mask_wells(
+        load_well_series(session, api10s, alignment=validated_alignment, ramp_anchors=anchors),
+        membership,
+        arps_switched,
     )
     if observed_wells:
         observed_agg = aggregate(
@@ -868,6 +958,23 @@ def _ratio_cohorts_or_400(cohorts: dict[str, list[str]] | None, modes: dict[str,
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _membership_or_400(
+    raw: dict[str, Any] | None,
+    ratio_cohorts: dict[str, list[str]] | None,
+    included: list[str],
+    modes: dict[str, str],
+) -> dict[str, Any]:
+    """A request's per-stream membership, canonical and checked: validated against the cohort, a ``ratio_cohorts``
+    list folded in (deal-intake's handoff keeps working unchanged), and stream-only wells refused on an Arps stream."""
+    try:
+        mem = sm.normalize(raw, included)
+        mem = sm.merge_ratio_cohorts(mem, ratio_cohorts, included, datetime.now(UTC).isoformat())
+        sm.validate_modes(mem, modes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return mem
+
+
 def _inherit_overrides(
     parent_overrides: dict[str, Any] | None, included_api10s: list[str]
 ) -> dict[str, Any]:
@@ -881,6 +988,18 @@ def _inherit_overrides(
         for api10, streams in (parent_overrides or {}).items()
         if api10 in included
     }
+
+
+def _stored_membership(tc: TypeCurve) -> dict[str, Any]:
+    """The curve's per-stream membership as stored. Safety net: a curve whose column is empty but whose saved series
+    still names a ratio cohort (a row that missed migration 0041's backfill) reads as that cohort, so a reaggregate or
+    a version save can never silently drop it."""
+    mem = copy.deepcopy(dict(tc.stream_membership or {}))
+    included = list(tc.included_api10s or [])
+    for st, ids in ratio_cohorts_from_series(tc.series).items():
+        if st not in mem:
+            mem[st] = sm.from_ratio_cohort(ids, included, None)
+    return mem
 
 
 def _empty_tc_for_resolver() -> TypeCurve:
@@ -944,7 +1063,12 @@ def compute_type_curve(
         alignment=req.alignment_method,
         n_months=req.n_months,
         stream_modes=modes,
-        ratio_cohorts=_ratio_cohorts_or_400(req.ratio_cohorts, modes),
+        stream_membership=_membership_or_400(
+            req.stream_membership,
+            _ratio_cohorts_or_400(req.ratio_cohorts, modes),
+            req.api10s,
+            modes,
+        ),
     )
     return ComputeResponse(**payload)
 
@@ -1147,6 +1271,7 @@ def _persist(
     req: SaveRequest,
     version_of: uuid.UUID | None,
     provenance: dict[str, Any],
+    stream_membership: dict[str, Any],
 ) -> TypeCurve:
     row = TypeCurve(
         id=uuid.uuid4(),
@@ -1159,6 +1284,7 @@ def _persist(
         series=payload,
         version_of=version_of,
         provenance=provenance,
+        stream_membership=stream_membership,
     )
     session.add(row)
     session.commit()
@@ -1170,6 +1296,12 @@ def _persist(
 def save_type_curve(req: SaveRequest, session: Session = Depends(get_session)) -> TypeCurveRow:
     modes = _stream_modes_or_400(req.stream_modes)
     _reject_overrides_on_ratio(None, req.fit_overrides, modes=modes)
+    membership = _membership_or_400(
+        req.stream_membership,
+        _ratio_cohorts_or_400(req.ratio_cohorts, modes),
+        req.included_api10s,
+        modes,
+    )
     payload = _compute(
         session,
         req.included_api10s,
@@ -1177,11 +1309,18 @@ def save_type_curve(req: SaveRequest, session: Session = Depends(get_session)) -
         alignment=req.alignment_method,
         n_months=req.n_months,
         stream_modes=modes,
-        ratio_cohorts=_ratio_cohorts_or_400(req.ratio_cohorts, modes),
+        stream_membership=membership,
     )
     payload = _apply_fit_overrides(payload, req.fit_overrides)
     provenance = _build_provenance(session, req)
-    row = _persist(session, payload=payload, req=req, version_of=None, provenance=provenance)
+    row = _persist(
+        session,
+        payload=payload,
+        req=req,
+        version_of=None,
+        provenance=provenance,
+        stream_membership=membership,
+    )
     log.info(
         "type_curve_saved",
         id=str(row.id),
@@ -1210,12 +1349,26 @@ def save_as_new_version(
         modes = _stream_modes_or_400(req.stream_modes)
     else:
         modes = stream_modes_from_series(parent.series)
-    # Ratio cohorts ride the lineage the same way: explicit wins; None inherits the parent's,
-    # kept only for streams that are still ratio-mode in this version.
-    if req.ratio_cohorts is not None:
-        cohorts = _ratio_cohorts_or_400(req.ratio_cohorts, modes)
+    # Per-stream membership rides the lineage the same way. An explicit request wins. None inherits
+    # the parent's, carried onto this version's cohort (stream_membership.rebase): a manual switch
+    # is kept and pruned to the cohort; a ratio cohort keeps its well list, and is dropped only when
+    # its stream is no longer ratio-mode here (as a saved ratio cohort always was). An explicit
+    # ratio_cohorts list is folded in on top; it never overwrites a manual switch (400 instead).
+    if req.stream_membership is not None:
+        base_membership: dict[str, Any] | None = req.stream_membership
     else:
-        cohorts = {st: ids for st, ids in ratio_cohorts_from_series(parent.series).items() if modes.get(st) == "ratio"}
+        base_membership = sm.drop_ratio_cohort_blocks(
+            sm.rebase(
+                _stored_membership(parent), list(parent.included_api10s or []), req.included_api10s
+            ),
+            modes,
+        )
+    membership = _membership_or_400(
+        base_membership,
+        _ratio_cohorts_or_400(req.ratio_cohorts, modes) if req.ratio_cohorts is not None else None,
+        req.included_api10s,
+        modes,
+    )
     _reject_overrides_on_ratio(None, req.fit_overrides, modes=modes)
     # tc=parent so the bands resolve override -> global exactly like
     # re-aggregating the parent. Without it the version's series silently
@@ -1228,7 +1381,7 @@ def save_as_new_version(
         n_months=req.n_months,
         tc=parent,
         stream_modes=modes,
-        ratio_cohorts=cohorts,
+        stream_membership=membership,
     )
     payload = _apply_fit_overrides(payload, req.fit_overrides)
     # Provenance on versions: fresh inputs win; a None (old-workflow
@@ -1247,6 +1400,7 @@ def save_as_new_version(
         req=req,
         version_of=parent.id,
         provenance=provenance,
+        stream_membership=membership,
     )
     # Risking and per-well overrides ride the lineage: a new version
     # inherits the parent's geologic MULs (the geology didn't change
@@ -1882,6 +2036,9 @@ def get_type_curve_workspace_wells(
     for f in forecast_rows:
         forecasts_by_well.setdefault(f.api10, {})[f.stream] = f
 
+    membership = _stored_membership(tc)
+    gas_off, water_off = sm.excluded(membership, "gas"), sm.excluded(membership, "water")
+
     out: list[WorkspaceWell] = []
     for api10 in api10s:
         well = wells_by_api10.get(api10)
@@ -1916,6 +2073,8 @@ def get_type_curve_workspace_wells(
                 oil=_stream(Stream.OIL),
                 gas=_stream(Stream.GAS),
                 water=_stream(Stream.WATER),
+                gas_used=api10 not in gas_off,
+                water_used=api10 not in water_off,
             )
         )
     return out
@@ -2203,6 +2362,13 @@ def patch_type_curve_membership(
                 flag_modified(tc, "forecast_overrides")
 
     if members != old_members:
+        # Per-stream membership follows the cohort: a removed well's switch goes with it (a re-add
+        # comes back with every stream ON -- the response's stream_membership shows it), a well
+        # added to the cohort stops being a stream-only well, a ratio cohort keeps its well list.
+        rebased = sm.rebase(_stored_membership(tc), old_members, members)
+        if rebased != (tc.stream_membership or {}):
+            tc.stream_membership = rebased
+            flag_modified(tc, "stream_membership")
         tc.included_api10s = members
         tc.is_stale = True
         flag_modified(tc, "included_api10s")
@@ -2221,6 +2387,76 @@ def patch_type_curve_membership(
         added=body.add,
         removed=body.remove,
         n_wells=len(members),
+    )
+    return TypeCurveRow.from_orm_row(tc)
+
+
+def _reaggregate_membership(tc: TypeCurve, api10s: list[str]) -> dict[str, Any]:
+    """The stored membership, re-checked against the curve as it stands (cohort + saved stream modes)."""
+    try:
+        mem = sm.normalize(_stored_membership(tc), api10s)
+        sm.validate_modes(mem, stream_modes_from_series(tc.series))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"cannot re-aggregate: {exc}") from exc
+    return mem
+
+
+@router.patch("/{type_curve_id}/stream-membership", response_model=TypeCurveRow)
+def patch_type_curve_stream_membership(
+    type_curve_id: uuid.UUID,
+    body: StreamMembershipPatch,
+    session: Session = Depends(get_session),
+) -> TypeCurveRow:
+    """Switch cohort wells off / on for gas or water, or manage stream-only wells; marks the curve stale.
+
+    Manual only: every well is named by the caller. ``series`` does not change here -- it changes on
+    /reaggregate, which refuses (422) a stream left with fewer than 3 contributing wells. A stream-only
+    well is refused (400) unless the stream is saved in ratio mode. Unknown api10s in ``add_extra`` are
+    refused (400), as in the cohort PATCH.
+    """
+    tc = session.get(TypeCurve, type_curve_id)
+    if tc is None:
+        raise HTTPException(status_code=404, detail="not found")
+    if body.add_extra:
+        known = set(
+            session.execute(select(Well.api10).where(Well.api10.in_(body.add_extra))).scalars()
+        )
+        unknown = [a for a in body.add_extra if a not in known]
+        if unknown:
+            raise HTTPException(status_code=400, detail=f"unknown api10s: {unknown}")
+    included = list(tc.included_api10s or [])
+    before = _stored_membership(tc)
+    try:
+        after = sm.apply_patch(
+            before,
+            included,
+            body.stream,
+            exclude=body.exclude,
+            include=body.include,
+            add_extra=body.add_extra,
+            remove_extra=body.remove_extra,
+            code=body.code,
+            note=body.note,
+            at=datetime.now(UTC).isoformat(),
+        )
+        sm.validate_modes(after, stream_modes_from_series(tc.series))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if after != (tc.stream_membership or {}):
+        tc.stream_membership = after
+        tc.is_stale = True
+        flag_modified(tc, "stream_membership")
+        session.commit()
+        session.refresh(tc)
+    log.info(
+        "stream_membership_patched",
+        type_curve_id=str(type_curve_id),
+        stream=body.stream,
+        excluded=len(body.exclude),
+        included=len(body.include),
+        extra_added=len(body.add_extra),
+        extra_removed=len(body.remove_extra),
+        code=body.code,
     )
     return TypeCurveRow.from_orm_row(tc)
 
@@ -2267,8 +2503,9 @@ def reaggregate_type_curve(
         # Preserve the saved series' per-stream modes — reaggregation
         # must never silently convert a ratio-mode stream back to Arps.
         stream_modes=stream_modes_from_series(tc.series),
-        # ... and never silently drop a separate ratio cohort (it is not the membership list).
-        ratio_cohorts=ratio_cohorts_from_series(tc.series),
+        # ... and never silently drop the per-stream membership (switched wells, stream-only
+        # wells, a ratio cohort): it is not the cohort list.
+        stream_membership=_reaggregate_membership(tc, api10s),
     )
     tc.series = payload
     tc.is_stale = False
