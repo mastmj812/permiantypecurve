@@ -121,6 +121,7 @@ _FETCH_ONE_SQL = text(
         we.lateral_closer_xy_ft,
         wdq.water_source,
         wdq.wor_cv,
+        wdq.wor_total_24,
 {_SCENARIO_COLUMNS_SQL}
     FROM curated.wells_enriched we
     LEFT JOIN curated.enverus_lateral_lines ell ON ell.api10 = we.api10
@@ -175,6 +176,7 @@ def _row_to_dto(row) -> WellHeader:  # type: ignore[no-untyped-def]
         lateral_closer_xy_ft=_to_float(row["lateral_closer_xy_ft"]),
         water_source=row["water_source"],
         wor_cv=_to_float(row["wor_cv"]),
+        wor_total_24=_to_float(row["wor_total_24"]),
         scenario_bench=row["scenario_bench"],
         scenario_class=row["scenario_class"],
         parent_benches_below=_to_tuple(row["parent_benches_below"]),
@@ -248,6 +250,7 @@ _HEADER_COLUMNS_SQL = f"""
     we.lateral_closer_xy_ft,
     wdq.water_source,
     wdq.wor_cv,
+    wdq.wor_total_24,
 {_SCENARIO_COLUMNS_SQL}
 """
 

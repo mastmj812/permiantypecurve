@@ -18,21 +18,36 @@ import {
   effectiveDecline,
 } from "../api/forecasts";
 import {
+  type MembershipStream,
   type StreamSeries,
   type TypeCurveRow,
   type WorkspaceWell,
   fetchTypeCurve,
   fetchTypeCurveWorkspaceWells,
   patchTypeCurveMembership,
+  patchTypeCurveStreamMembership,
   reaggregateTypeCurve,
 } from "../api/typeCurves";
 import type { ReasonCode } from "../api/types";
 import { ExclusionReasonControl } from "../components/ExclusionReasonControl";
-import { WaterSourceCompositionChip } from "../components/WaterSourceBadge";
+import {
+  WaterSourceBadge,
+  WaterSourceCompositionChip,
+} from "../components/WaterSourceBadge";
 import { ForecastDetailModal } from "../forecasts/ForecastDetailModal";
 import { Th, type SortDir } from "../forecasts/reviewTable";
 import { fmtDi, fmtInt, fmtVol } from "../forecasts/reviewTableHelpers";
 import { TypeCurveChart } from "../type_curves/TypeCurveChart";
+import {
+  MEMBERSHIP_STREAMS,
+  countLine,
+  fmtWor,
+  isUsed,
+  offReason,
+  reasonsFor,
+  streamCounts,
+  wouldChange,
+} from "../type_curves/streamMembership";
 
 interface Props {
   typeCurveId: string;
@@ -51,6 +66,10 @@ type SortKey =
   | "oil_di"
   | "gas_di"
   | "water_di"
+  | "water_source"
+  | "wor_total"
+  | "gas_used"
+  | "water_used"
   | "source";
 
 const STREAMS: Stream[] = ["oil", "gas", "water"];
@@ -221,6 +240,57 @@ export function TypeCurveWellsPage({ typeCurveId, onExit }: Props) {
     }
   }
 
+  // ---- per-stream membership: gas / water switches ----
+  // MANUAL ONLY: a switch acts on the wells the engineer ticked or
+  // clicked, never on wells chosen by a rule. Switching OFF asks for one
+  // reason (it covers the whole set); switching back ON needs none.
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [switchOff, setSwitchOff] = useState<{
+    stream: MembershipStream;
+    api10s: string[];
+  } | null>(null);
+  const [switchCode, setSwitchCode] = useState("");
+  const [switchNote, setSwitchNote] = useState("");
+
+  function toggleSelected(api10: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(api10)) next.delete(api10);
+      else next.add(api10);
+      return next;
+    });
+  }
+
+  async function applySwitch(
+    stream: MembershipStream,
+    body: { exclude?: string[]; include?: string[]; remove_extra?: string[]; code?: string; note?: string | null },
+  ): Promise<void> {
+    setBusy(`switch:${stream}`);
+    setErr(null);
+    try {
+      await patchTypeCurveStreamMembership(typeCurveId, { stream, ...body });
+      await refresh();
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  // Ask to switch the given wells for a stream. Only wells whose switch
+  // would change are sent. OFF opens the reason dialog; ON applies now.
+  function requestSwitch(stream: MembershipStream, api10s: string[], turnOn: boolean) {
+    const targets = wouldChange(wells ?? [], api10s, stream, turnOn);
+    if (targets.length === 0) return;
+    if (turnOn) {
+      void applySwitch(stream, { include: targets });
+      return;
+    }
+    setSwitchCode(stream === "gas" ? "other" : "");
+    setSwitchNote("");
+    setSwitchOff({ stream, api10s: targets });
+  }
+
   async function rerunAggregation(): Promise<void> {
     setBusy("reaggregate");
     setErr(null);
@@ -336,6 +406,10 @@ export function TypeCurveWellsPage({ typeCurveId, onExit }: Props) {
         case "oil_di": return diFromPayload(w.oil.payload) ?? -1;
         case "gas_di": return diFromPayload(w.gas.payload) ?? -1;
         case "water_di": return diFromPayload(w.water.payload) ?? -1;
+        case "water_source": return w.well_water_source ?? "";
+        case "wor_total": return w.well_wor_total_24 ?? -1;
+        case "gas_used": return isUsed(w, "gas") ? 1 : 0;
+        case "water_used": return isUsed(w, "water") ? 1 : 0;
         case "source": return rowSource(w);
       }
     };
@@ -418,6 +492,34 @@ export function TypeCurveWellsPage({ typeCurveId, onExit }: Props) {
     };
   }, [tc, qcStream]);
   const qcXMaxMonths = qcSeries?.p50.length ?? null;
+
+  // Per-stream membership summary (counts, mode, where the list came from).
+  const membership = tc?.stream_membership ?? null;
+  const streamInfo = useMemo(
+    () =>
+      MEMBERSHIP_STREAMS.map((s) => {
+        const c = streamCounts(wells ?? [], membership, s);
+        const block = membership?.[s];
+        return {
+          stream: s,
+          counts: c,
+          ratio: tc?.series?.streams?.[s]?.fitted?.mode === "ratio",
+          fromRatioCohort: block?.source === "ratio_cohort",
+          extras: Object.keys(block?.extra ?? {}),
+          switched: c.off > 0 || c.extra > 0,
+        };
+      }),
+    [wells, membership, tc],
+  );
+  const anySwitched = streamInfo.some((i) => i.switched);
+  const qcInfo = streamInfo.find((i) => i.stream === qcStream);
+  // Water chip: the wells that FEED water (the cohort when nothing is switched).
+  const waterFeedApi10s = useMemo(
+    () => (wells ?? []).filter((w) => isUsed(w, "water")).map((w) => w.api10),
+    [wells],
+  );
+  const selectedShown = sorted.filter((w) => selected.has(w.api10)).map((w) => w.api10);
+  const allShownSelected = sorted.length > 0 && selectedShown.length === sorted.length;
 
   return (
     <div className="page">
@@ -547,9 +649,18 @@ export function TypeCurveWellsPage({ typeCurveId, onExit }: Props) {
             {/* Cohort water-provenance mix — how much of the water fit
                 rests on vendor-calculated data. Flag only. */}
             {qcStream === "water" && (
-              <WaterSourceCompositionChip api10s={tc?.included_api10s ?? []} />
+              <WaterSourceCompositionChip
+                api10s={waterFeedApi10s.length > 0 ? waterFeedApi10s : tc?.included_api10s ?? []}
+              />
             )}
           </h3>
+          {qcInfo?.switched && (
+            <div className="muted" style={{ fontSize: 13, marginBottom: 6 }}>
+              {qcInfo.ratio
+                ? `${qcStream} is in ratio mode: the bands here are the whole cohort's; the published ${qcStream} is a ratio fitted on its ${qcInfo.counts.members} wells and applied to the curve's oil.`
+                : `${qcStream} bands and fit use the ${qcInfo.counts.members} wells that feed ${qcStream} (as of the last aggregation).`}
+            </div>
+          )}
           <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
             <TypeCurveChart
               series={qcSeries}
@@ -565,10 +676,115 @@ export function TypeCurveWellsPage({ typeCurveId, onExit }: Props) {
         </section>
       )}
 
+      {wells != null && wells.length > 0 && (
+        <section
+          className="filter-section"
+          style={{ margin: "8px 16px", padding: "10px 12px" }}
+        >
+          <h3 style={{ display: "flex", alignItems: "baseline", gap: 12 }}>
+            <span>Wells feeding each stream</span>
+            <span className="muted" style={{ fontWeight: 400 }}>
+              oil: all {wells.length} cohort wells. Gas and water can be
+              switched off per well — only by you; nothing is switched by a
+              rule.
+            </span>
+          </h3>
+          {streamInfo.map((i) => (
+            <div key={i.stream} style={{ fontSize: 14, margin: "4px 0" }}>
+              <strong>{countLine(i.stream, i.counts)}</strong>
+              <span className="muted">
+                {" "}
+                · {i.ratio ? "ratio vs cum oil" : "Arps"}
+                {i.fromRatioCohort &&
+                  " · list set by the deal-intake handoff (changing a switch makes it yours)"}
+                {!i.ratio && i.switched && i.counts.members < 3 &&
+                  " · fewer than 3 wells: re-aggregation will refuse"}
+              </span>
+              {i.extras.length > 0 && (
+                <div style={{ marginTop: 4, display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  <span className="muted">{i.stream}-only wells:</span>
+                  {i.extras.map((a) => (
+                    <span key={a} className="badge badge-muted" title={`Outside the oil cohort; feeds ${i.stream} only`}>
+                      {a}{" "}
+                      <button
+                        type="button"
+                        className="link-btn"
+                        disabled={busy != null}
+                        title={`Stop using ${a} for ${i.stream}`}
+                        onClick={() => void applySwitch(i.stream, { remove_extra: [a] })}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              marginTop: 8,
+              flexWrap: "wrap",
+            }}
+          >
+            <span className="muted">
+              {selectedShown.length === 0
+                ? "Tick wells in the table to switch several at once."
+                : `${selectedShown.length} ticked:`}
+            </span>
+            {selectedShown.length > 0 && (
+              <>
+                {MEMBERSHIP_STREAMS.slice().reverse().map((s) => (
+                  <span key={s} style={{ display: "inline-flex", gap: 4 }}>
+                    <button
+                      type="button"
+                      className="tb-btn"
+                      disabled={busy != null || wouldChange(wells, selectedShown, s, false).length === 0}
+                      onClick={() => requestSwitch(s, selectedShown, false)}
+                    >
+                      {s} off
+                    </button>
+                    <button
+                      type="button"
+                      className="tb-btn"
+                      disabled={busy != null || wouldChange(wells, selectedShown, s, true).length === 0}
+                      onClick={() => requestSwitch(s, selectedShown, true)}
+                    >
+                      {s} on
+                    </button>
+                  </span>
+                ))}
+                <button type="button" className="link-btn" onClick={() => setSelected(new Set())}>
+                  clear ticks
+                </button>
+              </>
+            )}
+            {anySwitched && tc?.is_stale && (
+              <span className="muted">
+                Switches take effect on the bands when you re-run aggregation.
+              </span>
+            )}
+          </div>
+        </section>
+      )}
+
       <div className="review-table" style={{ margin: "0 16px" }}>
         <table>
           <thead>
             <tr>
+              <th onClick={(e) => e.stopPropagation()}>
+                <input
+                  type="checkbox"
+                  aria-label="tick all wells shown"
+                  checked={allShownSelected}
+                  onChange={() =>
+                    setSelected(allShownSelected ? new Set() : new Set(sorted.map((w) => w.api10)))
+                  }
+                />
+              </th>
               <Th k="api10" sortKey={sortKey} sortDir={sortDir} onClick={clickHeader}>
                 api10
               </Th>
@@ -602,6 +818,20 @@ export function TypeCurveWellsPage({ typeCurveId, onExit }: Props) {
               <Th k="water_di" sortKey={sortKey} sortDir={sortDir} onClick={clickHeader}>
                 Water Di
               </Th>
+              <Th k="water_source" sortKey={sortKey} sortDir={sortDir} onClick={clickHeader}>
+                water data
+              </Th>
+              <Th k="wor_total" sortKey={sortKey} sortDir={sortDir} onClick={clickHeader}>
+                <span title="Total water / total oil over months 1-24 on production (months with oil > 0 and water > 0). BOX and deal-intake leave a well above 15 out of their water analogs. Shown for information: nothing is switched by it.">
+                  water / oil 1–24
+                </span>
+              </Th>
+              <Th k="gas_used" sortKey={sortKey} sortDir={sortDir} onClick={clickHeader}>
+                gas
+              </Th>
+              <Th k="water_used" sortKey={sortKey} sortDir={sortDir} onClick={clickHeader}>
+                water
+              </Th>
               <Th k="source" sortKey={sortKey} sortDir={sortDir} onClick={clickHeader}>
                 source
               </Th>
@@ -622,6 +852,14 @@ export function TypeCurveWellsPage({ typeCurveId, onExit }: Props) {
                   className="row-clickable"
                   onClick={() => setOpenApi10(w.api10)}
                 >
+                  <td onClick={(e) => e.stopPropagation()}>
+                    <input
+                      type="checkbox"
+                      aria-label={`tick ${w.api10}`}
+                      checked={selected.has(w.api10)}
+                      onChange={() => toggleSelected(w.api10)}
+                    />
+                  </td>
                   <td>{w.api10}</td>
                   <td>{w.well_name ?? "—"}</td>
                   <td>{w.well_formation ?? "—"}</td>
@@ -633,6 +871,32 @@ export function TypeCurveWellsPage({ typeCurveId, onExit }: Props) {
                   <td>{fmtDi(diFromPayload(w.oil.payload))}</td>
                   <td>{fmtDi(diFromPayload(w.gas.payload))}</td>
                   <td>{fmtDi(diFromPayload(w.water.payload))}</td>
+                  <td>
+                    <WaterSourceBadge source={w.well_water_source} worCv={w.well_wor_cv} />
+                  </td>
+                  <td>{fmtWor(w.well_wor_total_24)}</td>
+                  {MEMBERSHIP_STREAMS.map((s) => {
+                    const on = isUsed(w, s);
+                    const why = offReason(membership, s, w.api10);
+                    return (
+                      <td key={s} onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          className={`tb-btn ${on ? "tb-active" : ""}`}
+                          disabled={busy != null}
+                          style={on ? undefined : { textDecoration: "line-through" }}
+                          title={
+                            on
+                              ? `This well feeds the curve's ${s}. Click to switch it off for ${s} (asks for a reason); it keeps feeding oil.`
+                              : `Switched off for ${s}${why ? `: ${why}` : ""}. Click to switch back on.`
+                          }
+                          onClick={() => requestSwitch(s, [w.api10], !on)}
+                        >
+                          {on ? "on" : "off"}
+                        </button>
+                      </td>
+                    );
+                  })}
                   <td>
                     {src === "override" && (
                       <span className="badge badge-warn">override</span>
@@ -662,7 +926,7 @@ export function TypeCurveWellsPage({ typeCurveId, onExit }: Props) {
             })}
             {!loading && sorted.length === 0 && (
               <tr>
-                <td colSpan={13} className="muted" style={{ textAlign: "center" }}>
+                <td colSpan={18} className="muted" style={{ textAlign: "center" }}>
                   No wells in this type curve.
                 </td>
               </tr>
@@ -723,6 +987,82 @@ export function TypeCurveWellsPage({ typeCurveId, onExit }: Props) {
                   className="tb-btn"
                   onClick={() => setRemoveTarget(null)}
                 >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {switchOff && (
+        <div className="modal-backdrop" onClick={() => setSwitchOff(null)}>
+          <div
+            className="modal"
+            style={{ maxWidth: 460 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <header className="modal-header">
+              <strong>
+                Switch {switchOff.stream} off on {switchOff.api10s.length} well
+                {switchOff.api10s.length === 1 ? "" : "s"}
+              </strong>
+              <button type="button" className="link-btn" onClick={() => setSwitchOff(null)}>
+                close
+              </button>
+            </header>
+            <div className="modal-body" style={{ display: "grid", gap: 12 }}>
+              <span className="muted" style={{ fontSize: 14 }}>
+                {switchOff.api10s.length === 1
+                  ? `${switchOff.api10s[0]} stays in the cohort and keeps feeding oil${switchOff.stream === "water" ? " and gas" : " and water"}.`
+                  : `These wells stay in the cohort and keep feeding oil${switchOff.stream === "water" ? " and gas" : " and water"}.`}{" "}
+                One reason covers the set. The bands change when you re-run
+                aggregation.
+              </span>
+              <label style={{ display: "grid", gap: 4 }}>
+                <span>Reason</span>
+                <select value={switchCode} onChange={(e) => setSwitchCode(e.target.value)}>
+                  <option value="" disabled>
+                    choose a reason…
+                  </option>
+                  {reasonsFor(switchOff.stream).map((r) => (
+                    <option key={r.code} value={r.code}>
+                      {r.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label style={{ display: "grid", gap: 4 }}>
+                <span>Note{switchCode === "other" ? " (required)" : " (optional)"}</span>
+                <input
+                  type="text"
+                  maxLength={500}
+                  value={switchNote}
+                  onChange={(e) => setSwitchNote(e.target.value)}
+                />
+              </label>
+              <div className="param-actions">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={
+                    busy != null ||
+                    switchCode === "" ||
+                    (switchCode === "other" && switchNote.trim() === "")
+                  }
+                  onClick={() => {
+                    const t = switchOff;
+                    setSwitchOff(null);
+                    void applySwitch(t.stream, {
+                      exclude: t.api10s,
+                      code: switchCode,
+                      note: switchNote.trim() === "" ? null : switchNote.trim(),
+                    });
+                  }}
+                >
+                  Switch off
+                </button>
+                <button type="button" className="tb-btn" onClick={() => setSwitchOff(null)}>
                   Cancel
                 </button>
               </div>

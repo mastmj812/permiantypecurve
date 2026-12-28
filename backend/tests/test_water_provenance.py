@@ -56,6 +56,7 @@ def _full_row(**overrides: object) -> dict[str, object]:
         "lateral_closer_xy_ft": None,
         "water_source": None,
         "wor_cv": None,
+        "wor_total_24": None,
         "scenario_bench": None,
         "scenario_class": None,
         "parent_benches_below": None,
@@ -78,9 +79,10 @@ def _full_row(**overrides: object) -> dict[str, object]:
 
 
 def test_row_to_dto_maps_water_provenance() -> None:
-    dto = _row_to_dto(_full_row(water_source="calculated", wor_cv=0.0123))
+    dto = _row_to_dto(_full_row(water_source="calculated", wor_cv=0.0123, wor_total_24=17.4))
     assert dto.water_source == "calculated"
     assert dto.wor_cv == 0.0123
+    assert dto.wor_total_24 == 17.4  # total water / total oil, months 1-24 (sql/41 v3): display only
 
 
 def test_row_to_dto_water_provenance_nullable() -> None:
@@ -89,13 +91,15 @@ def test_row_to_dto_water_provenance_nullable() -> None:
     dto = _row_to_dto(_full_row())
     assert dto.water_source is None
     assert dto.wor_cv is None
+    assert dto.wor_total_24 is None
 
 
 def test_upsert_values_pass_water_provenance_through() -> None:
-    h = WellHeader(api10="4200000001", water_source="measured", wor_cv=1.85)
+    h = WellHeader(api10="4200000001", water_source="measured", wor_cv=1.85, wor_total_24=2.71)
     values = header_to_upsert_values(h, datetime.now(UTC))
     assert values["water_source"] == "measured"
     assert values["wor_cv"] == 1.85
+    assert values["wor_total_24"] == 2.71
 
 
 def test_both_fetch_sql_paths_join_water_data_quality() -> None:
@@ -106,8 +110,10 @@ def test_both_fetch_sql_paths_join_water_data_quality() -> None:
     assert "curated.water_data_quality" in single
     assert "wdq.water_source" in single
     assert "wdq.wor_cv" in single
+    assert "wdq.wor_total_24" in single
     assert "wdq.water_source" in _HEADER_COLUMNS_SQL
     assert "wdq.wor_cv" in _HEADER_COLUMNS_SQL
+    assert "wdq.wor_total_24" in _HEADER_COLUMNS_SQL
     # The bulk fetcher assembles its FROM clause inline — check the
     # source so the join can't be dropped there while the column block
     # still references the wdq alias (which would be a runtime error

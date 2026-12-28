@@ -95,6 +95,7 @@ def header_to_upsert_values(h: WellHeader, now: datetime) -> dict[str, Any]:
         "lateral_closer_xy_ft": h.lateral_closer_xy_ft,
         "water_source": h.water_source,
         "wor_cv": h.wor_cv,
+        "wor_total_24": h.wor_total_24,
         # Development scenario (curated.dev_scenario) — verbatim passthrough.
         "scenario_bench": h.scenario_bench,
         "scenario_class": h.scenario_class,
