@@ -74,8 +74,12 @@ describe("stream membership helpers", () => {
 
   it("gives the stored reason for a switched-off well, and nothing for a well that is on", () => {
     expect(offReason(MEM, "water", "4230100002")).toBe("water is tied to gas (fixed ratio to gas)");
-    expect(offReason(MEM, "water", "4230100003")).toBe(
-      "other (say why in the note): allocation looks off",
+    expect(offReason(MEM, "water", "4230100003")).toBe("allocation looks off");
+    const handoff: StreamMembership = {
+      water: { excluded: { "4230100002": { code: "other", note: "ratio cohort", at: null } }, extra: {}, source: "ratio_cohort" },
+    };
+    expect(offReason(handoff, "water", "4230100002")).toBe(
+      "not on the deal-intake handoff's list for this stream",
     );
     expect(offReason(MEM, "water", "4230100001")).toBeNull();
     expect(offReason(MEM, "gas", "4230100004")).toBeNull(); // off, but no stored block here

@@ -73,6 +73,9 @@ export function offReason(
 ): string | null {
   const e = membership?.[stream]?.excluded?.[api10];
   if (!e) return null;
+  // A deal-intake handoff's fixed list is stored as other + "ratio cohort".
+  if (e.code === "other" && e.note === "ratio cohort") return "not on the deal-intake handoff's list for this stream";
+  if (e.code === "other") return e.note ? e.note : "other";
   const label = reasonLabel(e.code);
   return e.note ? `${label}: ${e.note}` : label;
 }
