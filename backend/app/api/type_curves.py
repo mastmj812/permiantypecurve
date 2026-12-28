@@ -1849,6 +1849,9 @@ def _metadata_csv(tc: TypeCurve, series: dict[str, Any]) -> bytes:
     writer.writerow(["created_at", tc.created_at.isoformat()])
     writer.writerow(["version_of", str(tc.version_of) if tc.version_of else ""])
     writer.writerow(["n_wells", len(tc.included_api10s or [])])
+    # Per-stream membership: only on a curve with switched wells.
+    for key, value in sm.metadata_rows(tc.stream_membership, list(tc.included_api10s or [])):
+        writer.writerow([key, value])
     writer.writerow([])
     writer.writerow(["filter_spec_key", "filter_spec_value"])
     for k, v in (tc.filter_spec or {}).items():

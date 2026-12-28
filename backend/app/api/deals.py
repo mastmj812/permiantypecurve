@@ -78,6 +78,7 @@ from app.exports.blueox import (
     blueox_filename,
     build_blueox_workbook,
     monthly_volumes_from_rates,
+    ratio_mode_streams,
     refused_ratio_streams,
     water_basis_text,
 )
@@ -150,6 +151,7 @@ from app.pdp import gpkg as pdp_gpkg
 from app.pdp import monthly as pdp_monthly
 from app.pdp.export import PdpExportError
 from app.pdp.service import PdpConfigError
+from app.type_curves import stream_membership as sm
 from app.type_curves.aggregate import PERCENTILE_KEYS
 from app.type_curves.risking import apply_risking, is_risked, normalize_multipliers
 from app.type_curves.scenario_facts import load_scenario_facts
@@ -437,6 +439,9 @@ def _write_metadata_sheet(
     ws.append(["created_at", tc.created_at.isoformat()])
     ws.append(["version_of", str(tc.version_of) if tc.version_of else ""])
     ws.append(["n_wells", len(tc.included_api10s or [])])
+    # Per-stream membership: only on a curve with switched wells.
+    for key, value in sm.metadata_rows(tc.stream_membership, list(tc.included_api10s or [])):
+        ws.append([key, value])
     ws.append([])
 
     ws.append(["filter_spec_key", "filter_spec_value"])
@@ -1200,7 +1205,12 @@ def _collect_blueox_zone(
         scenario_scope=tuple(
             f"{ref.deal_id}/{ref.scenario_id}" for ref in (spec.scenario_scope or [])
         ),
-        water_basis=water_basis_text(series, tc.filter_spec),
+        water_basis=water_basis_text(series, tc.filter_spec, tc.stream_membership),
+        stream_wells=sm.zone_stream_wells_text(
+            tc.stream_membership,
+            list(tc.included_api10s or []),
+            dict.fromkeys(ratio_mode_streams(series), "ratio"),
+        ),
     )
 
 

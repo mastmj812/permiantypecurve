@@ -305,3 +305,115 @@ def n_with_stream(wells: Sequence[WellSeries], stream: str) -> int:
     """Wells that contribute at least one value to ``stream``."""
     attr = _RATES_ATTR[stream]
     return sum(1 for w in wells if any(v is not None for v in getattr(w, attr)))
+
+
+# ----------------------------------------------------------------------------
+# What the exports say (pure). Nothing here is written for a curve with no block:
+# an unswitched curve's exports are unchanged.
+# ----------------------------------------------------------------------------
+
+REASON_SHORT: dict[str, str] = {
+    "water_calculated": "vendor-calculated water",
+    "water_gas_tied": "water tied to gas",
+    "water_oil_ratio_high": "water / oil too high",
+    "water_indeterminate": "water provenance unclear",
+    "other": "other",
+}
+
+
+def reason_text(entry: Mapping[str, Any] | None) -> str:
+    """One switched-off well's reason, in words. A handoff list's "other / ratio cohort" reads as what it is."""
+    e = entry or {}
+    code, note = e.get("code") or "other", e.get("note")
+    if code == "other" and note == "ratio cohort":
+        return "not on the handoff's list"
+    if code == "other":
+        return str(note) if note else "other"
+    label = REASON_SHORT.get(code, code)
+    return f"{label}: {note}" if note else label
+
+
+def wells_text(mem: Mapping[str, Any] | None, included: Sequence[str], stream: str) -> str | None:
+    """ "9 of 15 cohort wells + 4 water-only"; None when the stream has no block."""
+    if not has_block(mem, stream):
+        return None
+    c = counts(mem, included, stream)
+    base = f"{c['n_cohort'] - c['n_excluded']} of {c['n_cohort']} cohort wells"
+    return f"{base} + {c['n_extra']} {stream}-only" if c["n_extra"] else base
+
+
+def has_manual_block(mem: Mapping[str, Any] | None) -> bool:
+    """True when an engineer has switched wells by hand on any stream (a handoff's ratio cohort alone is not that)."""
+    return any((b or {}).get("source") == SOURCE_MANUAL for b in (mem or {}).values())
+
+
+def zone_stream_wells_text(
+    mem: Mapping[str, Any] | None, included: Sequence[str], ratio_modes: Mapping[str, str]
+) -> str | None:
+    """The drop's ``zone_stream_wells[<zone>]`` value: which wells fed gas / water, per stream that has a block, with the
+    reasons counted. Declared only where an engineer switched wells by hand, so a drop of an untouched curve (including a
+    deal-intake curve with its handoff cohort) carries no new key."""
+    if not has_manual_block(mem):
+        return None
+    parts: list[str] = []
+    for stream in ("water", "gas"):
+        txt = wells_text(mem, included, stream)
+        if txt is None:
+            continue
+        mode = "ratio vs cum oil" if ratio_modes.get(stream) == "ratio" else "Arps"
+        tally: dict[str, int] = {}
+        for e in (_block(mem, stream).get("excluded") or {}).values():
+            code = e.get("code") or "other"
+            # counted by reason class: a free-text note is not repeated in the drop
+            k = (
+                "not on the handoff's list"
+                if (code, e.get("note")) == ("other", "ratio cohort")
+                else REASON_SHORT.get(code, code)
+            )
+            tally[k] = tally.get(k, 0) + 1
+        off = "; off: " + ", ".join(f"{n} {k}" for k, n in sorted(tally.items())) if tally else ""
+        parts.append(f"{stream} ({mode}) fed by {txt}{off}")
+    return " | ".join(parts) if parts else None
+
+
+def metadata_rows(mem: Mapping[str, Any] | None, included: Sequence[str]) -> list[tuple[str, str]]:
+    """Field / value rows for a curve's metadata export: per switched stream, the well count, the wells switched off with
+    their reasons, and the stream-only wells. Empty for a curve with nothing switched."""
+    rows: list[tuple[str, str]] = []
+    for stream in STREAMS:
+        txt = wells_text(mem, included, stream)
+        if txt is None:
+            continue
+        block = _block(mem, stream)
+        rows.append((f"{stream}_wells", txt))
+        rows.append(
+            (
+                f"{stream}_wells_list_source",
+                "engineer" if block.get("source") == SOURCE_MANUAL else "deal-intake handoff",
+            )
+        )
+        exc = block.get("excluded") or {}
+        if exc:
+            rows.append(
+                (
+                    f"{stream}_wells_off",
+                    "; ".join(f"{a} ({reason_text(exc[a])})" for a in included if a in exc),
+                )
+            )
+        if block.get("extra"):
+            rows.append((f"{stream}_only_wells", ", ".join(block["extra"])))
+    return rows
+
+
+def roster_cells(mem: Mapping[str, Any] | None, api10: str, in_cohort: bool) -> list[Any]:
+    """[gas_used, water_used, stream_switch_reason] for one roster row. Blank for a well that is not in the cohort."""
+    if not in_cohort:
+        return [None, None, None]
+    cells: list[Any] = []
+    why: list[str] = []
+    for stream in STREAMS:
+        e = (_block(mem, stream).get("excluded") or {}).get(api10)
+        cells.append("no" if e is not None else "yes")
+        if e is not None:
+            why.append(f"{stream}: {reason_text(e)}")
+    return [*cells, "; ".join(why) or None]

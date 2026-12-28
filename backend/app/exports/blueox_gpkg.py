@@ -465,6 +465,9 @@ def _manifest_rows(data: BlueOxExportData) -> list[tuple[str, str]]:
     for z in data.zones:
         if z.scenario_scope:
             rows.append((f"zone_scenario_scope[{z.zone_name}]", "; ".join(z.scenario_scope)))
+    for z in data.zones:
+        if z.stream_wells:  # ledger §16: optional, only where wells were switched by hand
+            rows.append((f"zone_stream_wells[{z.zone_name}]", z.stream_wells))
     rows.append(
         (
             "inventory_category_basis",
