@@ -23,7 +23,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { listDeals, type DealSummary } from "../api/deals";
-import { patchTypeCurveMembership } from "../api/typeCurves";
+import {
+  patchTypeCurveMembership,
+  patchTypeCurveStreamMembership,
+} from "../api/typeCurves";
+import {
+  COHORT_HALO_COLOR,
+  GAS_ONLY_HALO_COLOR,
+  WATER_ONLY_HALO_COLOR,
+} from "../map/wellsLayers";
 import {
   activeCohort,
   useCohortStore,
@@ -145,6 +153,34 @@ export function CohortBar() {
       }
     }
 
+    // Stream-only add (per-stream membership): the staged wells OUTSIDE
+    // the cohort feed one stream only. Allowed only while that stream is
+    // in ratio mode — the wells teach the ratio, which is applied to the
+    // curve's own oil. Manual: exactly the staged wells, nothing else.
+    const mode = tcAddWellsMode;
+    function newStreamOnly(stream: "gas" | "water"): string[] {
+      const have = new Set(mode.streamOnly[stream]);
+      return newWells.filter((a) => !have.has(a));
+    }
+    async function handleAddStreamOnly(stream: "gas" | "water") {
+      const targets = newStreamOnly(stream);
+      if (targets.length === 0 || addBusy) return;
+      setAddBusy(true);
+      setAddErr(null);
+      try {
+        await patchTypeCurveStreamMembership(tcId, { stream, add_extra: targets });
+        clearSelection();
+        setTcAddWellsMode(null);
+        const base = window.location.pathname + window.location.search;
+        window.history.pushState(null, "", `${base}#/type-curves/${tcId}/wells`);
+        window.dispatchEvent(new HashChangeEvent("hashchange"));
+      } catch (e) {
+        setAddErr(e instanceof Error ? e.message : String(e));
+      } finally {
+        setAddBusy(false);
+      }
+    }
+
     function handleCancel() {
       setTcAddWellsMode(null);
       window.location.hash = `#/type-curves/${tcId}/wells`;
@@ -159,6 +195,15 @@ export function CohortBar() {
           </span>
           <span className="muted">
             · lasso / box / click wells on the map to stage them
+          </span>
+          <span className="muted">
+            · halo: <span style={{ color: COHORT_HALO_COLOR }}>cohort</span>
+            {mode.streamOnly.water.length > 0 && (
+              <>, <span style={{ color: WATER_ONLY_HALO_COLOR }}>water-only ({mode.streamOnly.water.length})</span></>
+            )}
+            {mode.streamOnly.gas.length > 0 && (
+              <>, <span style={{ color: GAS_ONLY_HALO_COLOR }}>gas-only ({mode.streamOnly.gas.length})</span></>
+            )}
           </span>
         </div>
         <div className="cohort-bar-actions">
@@ -188,6 +233,30 @@ export function CohortBar() {
               ? "adding…"
               : `Add ${newWells.length} to TC`}
           </button>
+          {(["water", "gas"] as const).map((s) => {
+            const targets = newStreamOnly(s);
+            const ratio = mode.ratioStreams.includes(s);
+            // Gas-only is rare: offer it only when gas is in ratio mode.
+            if (s === "gas" && !ratio) return null;
+            return (
+              <button
+                key={s}
+                type="button"
+                className="tb-btn"
+                disabled={!ratio || targets.length === 0 || addBusy}
+                title={
+                  !ratio
+                    ? `${s} is in Arps mode on this curve. A ${s}-only well can only teach a ratio: switch ${s} to "ratio vs cum oil" on the Type Curve tab first.`
+                    : targets.length === 0
+                      ? `Stage at least one well outside the cohort that is not already ${s}-only`
+                      : `These ${targets.length} well${targets.length === 1 ? "" : "s"} will feed ${s} only: the ${s} ratio is fitted on them, then applied to the curve's own oil. They do not join the oil cohort.`
+                }
+                onClick={() => void handleAddStreamOnly(s)}
+              >
+                {`Add ${targets.length} as ${s}-only`}
+              </button>
+            );
+          })}
           <button type="button" className="tb-btn" onClick={handleCancel}>
             Cancel
           </button>

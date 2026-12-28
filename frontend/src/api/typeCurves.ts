@@ -385,6 +385,32 @@ export interface WorkspaceWell {
   water_used: boolean;
 }
 
+// A well outside the cohort that feeds one stream only (ratio mode only).
+export interface StreamOnlyWell {
+  stream: MembershipStream;
+  api10: string;
+  well_name: string | null;
+  well_operator: string | null;
+  well_formation: string | null;
+  well_county: string | null;
+  well_first_prod_date: string | null;
+  well_lateral_ft: number | null;
+  well_water_source: string | null;
+  well_wor_total_24: number | null;
+  // Miles from the nearest cohort well in map view (0 = the sticks cross).
+  distance_mi: number | null;
+  added_at: string | null;
+  known: boolean;
+  // false = no oil forecast yet, so it does not count toward the ratio fit.
+  has_forecast: boolean;
+}
+
+export async function fetchTypeCurveStreamOnlyWells(id: string): Promise<StreamOnlyWell[]> {
+  const r = await apiFetch(`/api/type-curves/${id}/stream-only-wells`);
+  if (!r.ok) throw new Error(`stream-only wells failed: ${r.status}`);
+  return (await r.json()) as StreamOnlyWell[];
+}
+
 export async function fetchTypeCurveWorkspaceWells(
   id: string,
 ): Promise<WorkspaceWell[]> {

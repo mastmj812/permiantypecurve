@@ -260,9 +260,21 @@ export interface MapState {
     // count "wells you're about to add (excluding those already in
     // the TC)" without re-fetching the TC on every selection change.
     existingApi10s: Set<string>;
+    // Per-stream membership context (docs/per-stream-membership): which
+    // streams are in ratio mode (only those can take stream-only wells)
+    // and the wells that already feed one stream only. Drives the
+    // "add as water-only" action and the map's stream-only halo.
+    ratioStreams: Array<"gas" | "water">;
+    streamOnly: { gas: string[]; water: string[] };
   } | null;
   setTcAddWellsMode: (
-    mode: { tcId: string; tcName: string; existingApi10s: Set<string> } | null,
+    mode: {
+      tcId: string;
+      tcName: string;
+      existingApi10s: Set<string>;
+      ratioStreams: Array<"gas" | "water">;
+      streamOnly: { gas: string[]; water: string[] };
+    } | null,
   ) => void;
 }
 

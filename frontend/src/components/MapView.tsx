@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import maplibregl, {
   type ExpressionSpecification,
   type MapGeoJSONFeature,
@@ -30,12 +30,17 @@ import {
   WELLS_INTERACTIVE_LAYERS,
   WELLS_LINES_SOLID_COHORT_LAYER,
   WELLS_LINES_SOLID_LAYER,
+  WELLS_LINES_STREAMONLY_LAYER,
   WELLS_POINTS_COHORT_LAYER,
+  WELLS_POINTS_STREAMONLY_LAYER,
   WELLS_POINTS_LAYER,
   WELLS_SOURCE_ID,
   cohortLineFilter,
   cohortPointFilter,
+  streamOnlyColor,
   wellsLinesSolidCohortLayer,
+  wellsLinesStreamOnlyLayer,
+  wellsPointsStreamOnlyLayer,
   wellsLinesSolidLayer,
   wellsPointsCohortLayer,
   wellsPointsLayer,
@@ -198,8 +203,16 @@ export function MapView() {
   const toggleApi10 = useMapStore((s) => s.toggleApi10);
   // Cohort api10s drive the sky-blue halo. Stable empty-array fallback
   // so React doesn't re-run the effect just because there's no cohort.
-  const cohortApi10s = useCohortStore(
+  const activeCohortApi10s = useCohortStore(
     (s) => activeCohort(s)?.api10s ?? EMPTY_COHORT_API10S,
+  );
+  // TC add-wells mode: the halo shows the OPEN CURVE's wells instead of
+  // the active cohort's — cohort wells sky-blue, and the wells that feed
+  // one stream only (water-only / gas-only) in their own colours.
+  const tcAddWellsMode = useMapStore((s) => s.tcAddWellsMode);
+  const cohortApi10s = useMemo(
+    () => (tcAddWellsMode ? [...tcAddWellsMode.existingApi10s] : activeCohortApi10s),
+    [tcAddWellsMode, activeCohortApi10s],
   );
 
   // -------------- init map (once) --------------
@@ -242,8 +255,10 @@ export function MapView() {
       // Cohort halos are added BEFORE the matching regular layer so
       // they paint underneath — the formation-colored stroke/circle
       // ends up centered inside the sky-blue halo for cohort wells.
+      map.addLayer(wellsPointsStreamOnlyLayer);
       map.addLayer(wellsPointsCohortLayer);
       map.addLayer(wellsPointsLayer);
+      map.addLayer(wellsLinesStreamOnlyLayer);
       map.addLayer(wellsLinesSolidCohortLayer);
       map.addLayer(wellsLinesSolidLayer);
 
@@ -451,6 +466,24 @@ export function MapView() {
     }
   }, [cohortApi10s, styleLoaded]);
 
+  // -------------- open curve's stream-only wells → halo --------------
+  useEffect(() => {
+    if (!styleLoaded) return;
+    const map = mapRef.current;
+    if (!map) return;
+    const water = tcAddWellsMode?.streamOnly.water ?? [];
+    const gas = tcAddWellsMode?.streamOnly.gas ?? [];
+    const all = [...new Set([...water, ...gas])];
+    if (map.getLayer(WELLS_POINTS_STREAMONLY_LAYER)) {
+      map.setFilter(WELLS_POINTS_STREAMONLY_LAYER, cohortPointFilter(all));
+      map.setPaintProperty(WELLS_POINTS_STREAMONLY_LAYER, "circle-color", streamOnlyColor(water));
+    }
+    if (map.getLayer(WELLS_LINES_STREAMONLY_LAYER)) {
+      map.setFilter(WELLS_LINES_STREAMONLY_LAYER, cohortLineFilter(all));
+      map.setPaintProperty(WELLS_LINES_STREAMONLY_LAYER, "line-color", streamOnlyColor(water));
+    }
+  }, [tcAddWellsMode, styleLoaded]);
+
   // -------------- well color mode (formation | scenario) --------------
   // Paint swap only — the tile URL (and so the filter) is untouched.
   useEffect(() => {
@@ -480,6 +513,8 @@ export function MapView() {
     for (const id of [
       WELLS_POINTS_COHORT_LAYER,
       WELLS_LINES_SOLID_COHORT_LAYER,
+      WELLS_POINTS_STREAMONLY_LAYER,
+      WELLS_LINES_STREAMONLY_LAYER,
     ]) {
       if (map.getLayer(id)) map.setLayoutProperty(id, "visibility", vis);
     }

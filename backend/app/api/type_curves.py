@@ -23,7 +23,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -469,6 +469,30 @@ class WorkspaceWell(BaseModel):
     # feeds oil and the other stream.
     gas_used: bool = True
     water_used: bool = True
+
+
+class StreamOnlyWell(BaseModel):
+    """A well outside the cohort that feeds one stream only (per-stream membership ``extra``)."""
+
+    stream: str  # "gas" | "water"
+    api10: str
+    well_name: str | None = None
+    well_operator: str | None = None
+    well_formation: str | None = None
+    well_county: str | None = None
+    well_first_prod_date: date | None = None
+    well_lateral_ft: float | None = None
+    well_water_source: str | None = None
+    well_wor_total_24: float | None = None
+    # Miles from the nearest cohort well (stick to stick; surface point where a stick is missing).
+    # None when neither side has a geometry.
+    distance_mi: float | None = None
+    added_at: str | None = None
+    # False = the api10 is not in the local wells table (never synced).
+    known: bool = True
+    # False = no oil forecast yet. The ratio is fitted on wells with forecasts and production,
+    # so such a well does not count toward the stream until it is forecast.
+    has_forecast: bool = True
 
 
 class OverrideWriteRequest(BaseModel):
@@ -2086,6 +2110,106 @@ def get_type_curve_workspace_wells(
             )
         )
     return out
+
+
+# Nearest-cohort-well distance for the stream-only wells, in miles. Geography distance between sticks
+# (surface point where a well has no stick). Both lists are bounded (<= 500 each).
+_STREAM_ONLY_DISTANCE_SQL = text(
+    """
+    SELECT e.api10,
+           MIN(ST_Distance(COALESCE(e.wellstick, e.sh_geom)::geography,
+                           COALESCE(c.wellstick, c.sh_geom)::geography)) / 1609.344 AS mi
+    FROM wells e
+    JOIN wells c ON c.api10 = ANY(:cohort)
+    WHERE e.api10 = ANY(:extras)
+      AND COALESCE(e.wellstick, e.sh_geom) IS NOT NULL
+      AND COALESCE(c.wellstick, c.sh_geom) IS NOT NULL
+    GROUP BY e.api10
+    """
+)
+
+
+def stream_only_rows(
+    membership: dict[str, Any],
+    wells_by_api10: dict[str, Any],
+    distance_mi: dict[str, float],
+    forecast_api10s: set[str] | None = None,
+) -> list[StreamOnlyWell]:
+    """The stream-only wells of a membership as rows, in stream then insertion order (pure)."""
+    out: list[StreamOnlyWell] = []
+    for stream in sm.STREAMS:
+        for api10, entry in ((membership.get(stream) or {}).get("extra") or {}).items():
+            w = wells_by_api10.get(api10)
+            d = distance_mi.get(api10)
+            out.append(
+                StreamOnlyWell(
+                    stream=stream,
+                    api10=api10,
+                    well_name=w.name if w else None,
+                    well_operator=w.operator if w else None,
+                    well_formation=w.formation if w else None,
+                    well_county=w.county if w else None,
+                    well_first_prod_date=w.first_prod_date if w else None,
+                    well_lateral_ft=float(w.lateral_ft) if w and w.lateral_ft is not None else None,
+                    well_water_source=w.water_source if w else None,
+                    well_wor_total_24=(
+                        float(w.wor_total_24) if w and w.wor_total_24 is not None else None
+                    ),
+                    distance_mi=float(d) if d is not None else None,
+                    added_at=(entry or {}).get("at"),
+                    known=w is not None,
+                    has_forecast=forecast_api10s is None or api10 in forecast_api10s,
+                )
+            )
+    return out
+
+
+@router.get("/{type_curve_id}/stream-only-wells", response_model=list[StreamOnlyWell])
+def get_type_curve_stream_only_wells(
+    type_curve_id: uuid.UUID, session: Session = Depends(get_session)
+) -> list[StreamOnlyWell]:
+    """The curve's gas-only / water-only wells with their headers and distance from the cohort.
+
+    Read-only. These wells are not in ``included_api10s``: they feed one ratio-mode stream only.
+    """
+    tc = session.get(TypeCurve, type_curve_id)
+    if tc is None:
+        raise HTTPException(status_code=404, detail="not found")
+    membership = _stored_membership(tc)
+    extras = sorted({a for st in sm.STREAMS for a in sm.extras(membership, st)})
+    if not extras:
+        return []
+    rows = session.execute(
+        select(
+            Well.api10,
+            Well.name,
+            Well.operator,
+            Well.formation_blueox.label("formation"),
+            Well.county,
+            Well.first_prod_date,
+            Well.lateral_ft,
+            Well.water_source,
+            Well.wor_total_24,
+        ).where(Well.api10.in_(extras))
+    ).all()
+    cohort = list(tc.included_api10s or [])
+    dist: dict[str, float] = {}
+    if cohort:
+        dist = {
+            r.api10: r.mi
+            for r in session.execute(
+                _STREAM_ONLY_DISTANCE_SQL, {"cohort": cohort, "extras": extras}
+            ).all()
+            if r.mi is not None
+        }
+    with_forecast = set(
+        session.execute(
+            select(Forecast.api10)
+            .where(Forecast.api10.in_(extras))
+            .where(Forecast.stream == Stream.OIL)
+        ).scalars()
+    )
+    return stream_only_rows(membership, {r.api10: r for r in rows}, dist, with_forecast)
 
 
 # ============================ Phase 2: workspace edits ============================

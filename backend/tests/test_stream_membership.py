@@ -461,3 +461,56 @@ def test_the_row_and_the_patch_model_expose_membership():
     with pytest.raises(ValueError):
         api.StreamMembershipPatch(stream="oil", exclude=[COHORT[0]])
     assert api.StreamMembershipPatch(stream="water").code == "other"
+
+
+# ----------------------------------------------------------------------------- stream-only wells listing
+
+
+def test_stream_only_rows_follow_the_membership_and_carry_headers_and_distance():
+    from types import SimpleNamespace
+
+    mem = sm.apply_patch({}, COHORT, "water", add_extra=OUT, at=AT)
+    mem = sm.apply_patch(mem, COHORT, "gas", add_extra=[OUT[1]], at=AT)
+    known = {
+        OUT[0]: SimpleNamespace(
+            name="STATE 1H",
+            operator="Op",
+            formation="WCA_1",
+            county="Lea",
+            first_prod_date=None,
+            lateral_ft=9800,
+            water_source="measured",
+            wor_total_24=3.2,
+        )
+    }
+    rows = api.stream_only_rows(mem, known, {OUT[0]: 12.5})
+    assert [(r.stream, r.api10) for r in rows] == [
+        ("gas", OUT[1]),
+        ("water", OUT[0]),
+        ("water", OUT[1]),
+    ]
+    w0 = rows[1]
+    assert (
+        w0.well_name,
+        w0.well_water_source,
+        w0.well_wor_total_24,
+        w0.distance_mi,
+        w0.added_at,
+        w0.known,
+    ) == ("STATE 1H", "measured", 3.2, 12.5, AT, True)
+    assert (
+        rows[2].known is False and rows[2].distance_mi is None
+    )  # not in the local wells table: stated, not hidden
+    assert api.stream_only_rows({}, {}, {}) == []
+    flagged = api.stream_only_rows(mem, known, {}, {OUT[0]})
+    assert [r.has_forecast for r in flagged] == [
+        False,
+        True,
+        False,
+    ]  # gas OUT[1], water OUT[0], water OUT[1]
+    assert all(r.has_forecast for r in rows)  # not asked: not flagged
+
+
+def test_distance_query_is_bound_parameters_and_geography():
+    q = " ".join(str(api._STREAM_ONLY_DISTANCE_SQL).split())
+    assert "ANY(:cohort)" in q and "ANY(:extras)" in q and "::geography" in q and "/ 1609.344" in q
