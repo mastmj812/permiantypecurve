@@ -97,6 +97,11 @@ class Well(Base):
     # signature of a vendor-calculated water stream. Diagnostic display
     # only — no app logic keys on it.
     wor_cv: Mapped[float | None] = mapped_column(Float)
+    # Total water / total oil over months 1-24 on production
+    # (curated.water_data_quality.wor_total_24, sql/41 v3). Shown on the
+    # type-curve wells page beside the water switch. Display only: no
+    # filter, no rule, nothing excluded by it.
+    wor_total_24: Mapped[float | None] = mapped_column(Float)
 
     # ---- Development scenario (engineering_db curated.dev_scenario, sql/50;
     # migration 0032). Classified at FIRST PRODUCTION by what was already

@@ -459,6 +459,8 @@ class WorkspaceWell(BaseModel):
     # ONLY — never a membership rule.
     well_water_source: str | None = None
     well_wor_cv: float | None = None
+    # wells.wor_total_24: total water / total oil, months 1-24. Display only.
+    well_wor_total_24: float | None = None
     oil: WorkspaceStream
     gas: WorkspaceStream
     water: WorkspaceStream
@@ -2025,6 +2027,7 @@ def get_type_curve_workspace_wells(
             Well.county,
             Well.water_source,
             Well.wor_cv,
+            Well.wor_total_24,
         ).where(Well.api10.in_(api10s))
     ).all()
     wells_by_api10 = {r.api10: r for r in well_rows}
@@ -2069,6 +2072,11 @@ def get_type_curve_workspace_wells(
                 well_water_source=well.water_source if well else None,
                 well_wor_cv=(
                     float(well.wor_cv) if well and well.wor_cv is not None else None
+                ),
+                well_wor_total_24=(
+                    float(well.wor_total_24)
+                    if well and well.wor_total_24 is not None
+                    else None
                 ),
                 oil=_stream(Stream.OIL),
                 gas=_stream(Stream.GAS),

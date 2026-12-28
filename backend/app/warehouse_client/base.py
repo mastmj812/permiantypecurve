@@ -109,6 +109,11 @@ class WellHeader:
     # (curated.water_data_quality.wor_cv). Near-zero = dead-flat WOR,
     # the calculated signature. Diagnostic display only.
     wor_cv: float | None = None
+    # Total water / total oil over months 1-24 on production (months with
+    # oil > 0 and water > 0): curated.water_data_quality.wor_total_24
+    # (engineering_db sql/41 v3). The number BOX and deal-intake cap their
+    # water analogs on (15). DISPLAY ONLY here: nothing is excluded by it.
+    wor_total_24: float | None = None
     # Development scenario at first production (curated.dev_scenario,
     # engineering_db sql/50) — see Well.scenario_class for the rule. All
     # None when the well is absent from the view (no production/stick).

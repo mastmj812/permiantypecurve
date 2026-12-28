@@ -251,3 +251,16 @@ Step 1 is code: `backend/app/type_curves/stream_membership.py` (the rules, pure)
 - Migration run up and down on a scratch copy of the local `type_curves` table (214 curves): 63 curves with a saved ratio cohort back-filled, each with exactly its saved well list; 151 left `{}`; downgrade drops the column; the `series` and cohort of every curve unchanged.
 - Recompute, main's code against this branch, read-only on the local database: 25 curves with nothing switched are identical in every value. The 63 ratio-cohort curves have identical oil; their water EUR agrees to 9e-16 relative (the member wells are summed in cohort order rather than list order, which moves the last bit of a floating-point mean).
 - The first scratch run failed and rolled back: the migration id was 33 characters and `alembic_version.version_num` holds 32. The id was shortened and a test now pins the length.
+
+## 17. Step 2 as built (2026-12-28)
+
+- **Sync of the water / oil number.** `wells.wor_total_24` (migration `0042_wells_wor_total_24`), filled from `curated.water_data_quality.wor_total_24` by the well-header sync, returned on the workspace wells as `well_wor_total_24`. Display only: no filter, no index, nothing is switched by it. It is NULL until the next header sync runs.
+- **Wells page** (`frontend/src/pages/TypeCurveWellsPage.tsx`, helpers in `frontend/src/type_curves/streamMembership.ts`):
+  - a "Wells feeding each stream" section: one count line per stream ("Water: 14 of 31 cohort wells + 6 water-only"), the stream's mode, a note when the list came from a deal-intake handoff, a warning when an Arps stream is under 3 wells, and the stream-only wells as removable chips;
+  - a tick box per row and for all rows shown; a bulk bar that acts on the ticked rows only (water off / on, gas off / on);
+  - new sortable columns: water data (the provenance badge), water / oil 1-24, and a gas and a water on / off switch per well;
+  - switching OFF asks for one reason for the set (water reasons for water; "other" with a required note for gas); switching ON needs none;
+  - no button picks wells. Sorting by "water data" or "water / oil" and ticking is how a set is chosen.
+- **The ratio-bands point from section 16.1** is stated under the QC chart when the stream shown has switched wells.
+- **The water chip** on the QC chart now counts the wells that feed water.
+- **Not built in step 2:** the Type Curve page itself is unchanged (its water chip still describes the whole cohort); adding stream-only wells from the map is step 3; exports are step 4.

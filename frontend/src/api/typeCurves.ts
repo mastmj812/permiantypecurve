@@ -177,6 +177,21 @@ export interface TypeCurveSummary {
   risk_multipliers?: RiskMultipliers;
 }
 
+// Per-stream well membership (backend app/type_curves/stream_membership.py).
+// Gas / water only — oil decides the cohort. {} = every cohort well feeds
+// every stream. Edited only through patchTypeCurveStreamMembership.
+export type MembershipStream = "gas" | "water";
+export interface StreamMembershipBlock {
+  // Cohort wells that do NOT feed the stream, with the engineer's reason.
+  excluded: Record<string, { code: string; note: string | null; at: string | null }>;
+  // Wells outside the cohort that feed the stream only (ratio mode only).
+  extra: Record<string, { at: string | null }>;
+  // "ratio_cohort" = a fixed list set by deal-intake's handoff (or back-filled
+  // from one); "manual" = an engineer has edited it.
+  source: "manual" | "ratio_cohort";
+}
+export type StreamMembership = Partial<Record<MembershipStream, StreamMembershipBlock>>;
+
 export interface TypeCurveRow extends TypeCurveSummary {
   filter_spec: Record<string, unknown>;
   included_api10s: string[];
@@ -184,6 +199,8 @@ export interface TypeCurveRow extends TypeCurveSummary {
   // Build-up provenance (raw funnel inputs, server-assembled). {} =
   // not recorded (curve saved before build-up tracking). Read-only.
   provenance: Record<string, unknown>;
+  // Absent on a backend older than migration 0041.
+  stream_membership?: StreamMembership;
 }
 
 export async function computeTypeCurve(args: {
@@ -356,9 +373,16 @@ export interface WorkspaceWell {
   // drives the water badge + workspace composition line.
   well_water_source: string | null;
   well_wor_cv: number | null;
+  // wells.wor_total_24: total water / total oil over months 1-24 on
+  // production. DISPLAY ONLY — shown beside the water switch.
+  well_wor_total_24: number | null;
   oil: WorkspaceStreamForecast;
   gas: WorkspaceStreamForecast;
   water: WorkspaceStreamForecast;
+  // Whether this cohort well feeds the curve's gas / water. false =
+  // switched off by an engineer; the well still feeds oil.
+  gas_used: boolean;
+  water_used: boolean;
 }
 
 export async function fetchTypeCurveWorkspaceWells(
@@ -421,6 +445,39 @@ export async function deleteForecastOverride(
   );
   if (!r.ok) throw new Error(`override delete failed: ${r.status} ${await r.text()}`);
   return (await r.json()) as WorkspaceStreamForecast;
+}
+
+// One engineer edit on one stream: switch the NAMED cohort wells off
+// (`exclude`, with one reason for the set) or back on (`include`), or
+// drop stream-only wells (`remove_extra`). Marks the curve stale; the
+// bands change on reaggregate. The server never picks wells.
+export async function patchTypeCurveStreamMembership(
+  id: string,
+  body: {
+    stream: MembershipStream;
+    exclude?: string[];
+    include?: string[];
+    add_extra?: string[];
+    remove_extra?: string[];
+    code?: string;
+    note?: string | null;
+  },
+): Promise<TypeCurveRow> {
+  const r = await apiFetch(`/api/type-curves/${id}/stream-membership`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      stream: body.stream,
+      exclude: body.exclude ?? [],
+      include: body.include ?? [],
+      add_extra: body.add_extra ?? [],
+      remove_extra: body.remove_extra ?? [],
+      code: body.code ?? "other",
+      note: body.note ?? null,
+    }),
+  });
+  if (!r.ok) throw new Error(`stream switch failed: ${r.status} ${await r.text()}`);
+  return (await r.json()) as TypeCurveRow;
 }
 
 export async function patchTypeCurveMembership(
