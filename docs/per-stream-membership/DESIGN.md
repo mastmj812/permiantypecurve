@@ -264,3 +264,11 @@ Step 1 is code: `backend/app/type_curves/stream_membership.py` (the rules, pure)
 - **The ratio-bands point from section 16.1** is stated under the QC chart when the stream shown has switched wells.
 - **The water chip** on the QC chart now counts the wells that feed water.
 - **Not built in step 2:** the Type Curve page itself is unchanged (its water chip still describes the whole cohort); adding stream-only wells from the map is step 3; exports are step 4.
+
+## 18. Step 3 as built (2026-12-28)
+
+- **Adding stream-only wells from the map.** In the curve's add-wells mode (wells page -> "add water-only wells from the map"), the bar now has "Add N as water-only" beside "Add N to TC". It acts on the staged wells that are outside the cohort and not already water-only. It is disabled, with the reason on hover, while water is in Arps mode (section 5.3). "Add N as gas-only" appears only when gas is in ratio mode. Nothing is pre-selected: the engineer stages the wells (set the map's water-data filter to "measured" to see candidates).
+- **Map colours in add-wells mode.** The halo now shows the OPEN CURVE's wells rather than the active map cohort's: cohort wells sky-blue (the existing halo), water-only wells teal, gas-only wells orange. The bar carries the legend with counts. Filter-based layers, like the cohort halo.
+- **Wells page.** The stream-only chips are replaced by a table: which stream the well feeds, header columns, water data badge, water / oil 1-24, miles from the nearest cohort well in map view (0 = the laterals cross in plan), and remove. A well with no oil forecast is badged "no forecast" (it does not count toward the ratio until forecast) and a button forecasts those wells, the same explicit step as for cohort wells. A well missing from the local wells table is badged "unknown well".
+- **Backend.** `GET /type-curves/{id}/stream-only-wells` (read-only): headers, the forecast flag and the distance (PostGIS geography, stick to stick, surface point where a stick is missing; bound parameters).
+- **Not built:** a "suggest" button that proposes measured-water wells by BOX's ladder (section 9.3, deferred by design). The Type Curve page's own water chip is still the whole cohort's.

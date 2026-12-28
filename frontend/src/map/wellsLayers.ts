@@ -24,6 +24,15 @@ export const WELLS_LINES_SOLID_LAYER = "wells-lines-solid";
 export const WELLS_POINTS_COHORT_LAYER = "wells-points-cohort";
 export const WELLS_LINES_SOLID_COHORT_LAYER = "wells-lines-solid-cohort";
 
+// Stream-only halo: wells OUTSIDE an open type curve's cohort that feed
+// one of its streams only (water-only / gas-only, per-stream membership).
+// Shown in the TC add-wells mode so the map says which wells feed which
+// stream. Filter-based, like the cohort halo.
+export const WELLS_POINTS_STREAMONLY_LAYER = "wells-points-streamonly";
+export const WELLS_LINES_STREAMONLY_LAYER = "wells-lines-streamonly";
+export const WATER_ONLY_HALO_COLOR = "#14b8a6"; // teal
+export const GAS_ONLY_HALO_COLOR = "#f97316"; // orange
+
 export const POINTS_MAXZOOM = 9;     // exclusive — switch to lines at 9
 export const LINES_MINZOOM = 9;
 
@@ -139,6 +148,59 @@ export function cohortLineFilter(api10s: string[]): ExpressionSpecification {
 export function cohortPointFilter(api10s: string[]): ExpressionSpecification {
   return ["in", ["get", "api10"], ["literal", api10s]];
 }
+
+// Halo colour for the stream-only layers: water-only teal, gas-only
+// orange (a well that is both reads as water-only). A plain data
+// expression — the zoom interpolation stays the outermost expression of
+// the width / radius properties, untouched.
+export function streamOnlyColor(waterOnly: string[]): ExpressionSpecification {
+  return [
+    "case",
+    ["in", ["get", "api10"], ["literal", waterOnly]],
+    WATER_ONLY_HALO_COLOR,
+    GAS_ONLY_HALO_COLOR,
+  ];
+}
+
+export const wellsPointsStreamOnlyLayer: LayerSpecification = {
+  id: WELLS_POINTS_STREAMONLY_LAYER,
+  type: "circle",
+  source: WELLS_SOURCE_ID,
+  "source-layer": "wells_points",
+  maxzoom: POINTS_MAXZOOM,
+  filter: cohortPointFilter([]),
+  paint: {
+    "circle-radius": [
+      "interpolate", ["linear"], ["zoom"],
+      3, 4.5,
+      6, 6.5,
+      8, 9.0,
+    ],
+    "circle-color": WATER_ONLY_HALO_COLOR,
+    "circle-opacity": 0.7,
+    "circle-stroke-width": 0,
+  },
+};
+
+export const wellsLinesStreamOnlyLayer: LayerSpecification = {
+  id: WELLS_LINES_STREAMONLY_LAYER,
+  type: "line",
+  source: WELLS_SOURCE_ID,
+  "source-layer": "wells_lines",
+  minzoom: LINES_MINZOOM,
+  filter: cohortLineFilter([]),
+  layout: { "line-cap": "round", "line-join": "round" },
+  paint: {
+    "line-color": WATER_ONLY_HALO_COLOR,
+    "line-width": [
+      "interpolate", ["linear"], ["zoom"],
+      9, 6.0,
+      12, 10.0,
+      14, 14.0,
+    ],
+    "line-opacity": 0.85,
+  },
+};
 
 export const wellsPointsCohortLayer: LayerSpecification = {
   id: WELLS_POINTS_COHORT_LAYER,

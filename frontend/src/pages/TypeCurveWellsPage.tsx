@@ -19,10 +19,12 @@ import {
 } from "../api/forecasts";
 import {
   type MembershipStream,
+  type StreamOnlyWell,
   type StreamSeries,
   type TypeCurveRow,
   type WorkspaceWell,
   fetchTypeCurve,
+  fetchTypeCurveStreamOnlyWells,
   fetchTypeCurveWorkspaceWells,
   patchTypeCurveMembership,
   patchTypeCurveStreamMembership,
@@ -173,6 +175,8 @@ function rowSource(w: WorkspaceWell): "override" | "global" | "missing" {
 export function TypeCurveWellsPage({ typeCurveId, onExit }: Props) {
   const [tc, setTc] = useState<TypeCurveRow | null>(null);
   const [wells, setWells] = useState<WorkspaceWell[] | null>(null);
+  // Wells outside the cohort that feed one stream only (water-only / gas-only).
+  const [streamOnly, setStreamOnly] = useState<StreamOnlyWell[]>([]);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -183,12 +187,54 @@ export function TypeCurveWellsPage({ typeCurveId, onExit }: Props) {
   const [qcStream, setQcStream] = useState<Stream>("oil");
 
   async function refresh(): Promise<void> {
-    const [tcRow, wellRows] = await Promise.all([
+    const [tcRow, wellRows, onlyRows] = await Promise.all([
       fetchTypeCurve(typeCurveId),
       fetchTypeCurveWorkspaceWells(typeCurveId),
+      // An older backend has no such route: the table is then simply empty.
+      fetchTypeCurveStreamOnlyWells(typeCurveId).catch(() => [] as StreamOnlyWell[]),
     ]);
     setTc(tcRow);
     setWells(wellRows);
+    setStreamOnly(onlyRows);
+  }
+
+  // Stream-only wells without an oil forecast do not count toward the
+  // ratio fit. Same explicit step as for cohort wells: the engineer
+  // starts the batch; the list refreshes when it lands.
+  async function forecastStreamOnly(api10s: string[]): Promise<void> {
+    if (api10s.length === 0 || busy != null) return;
+    setBusy("forecasting-extra");
+    setErr(null);
+    try {
+      await batchForecast(api10s);
+    } catch (e) {
+      setErr(String(e));
+      setBusy(null);
+      return;
+    }
+    const startedAt = Date.now();
+    const tick = async () => {
+      let left = api10s.length;
+      try {
+        const rows = await fetchTypeCurveStreamOnlyWells(typeCurveId);
+        setStreamOnly(rows);
+        const pending = new Set(rows.filter((r) => !r.has_forecast).map((r) => r.api10));
+        left = api10s.filter((a) => pending.has(a)).length;
+      } catch {
+        /* transient: keep polling */
+      }
+      if (left === 0 || Date.now() - startedAt > 60_000) {
+        setBusy(null);
+        if (left > 0) {
+          setErr(
+            `${left} stream-only well${left === 1 ? "" : "s"} still without a forecast after 60s (often a well with no production rows). They do not count toward the ratio until forecast.`,
+          );
+        }
+        return;
+      }
+      setTimeout(() => void tick(), 3000);
+    };
+    setTimeout(() => void tick(), 3000);
   }
 
   useEffect(() => {
@@ -512,6 +558,33 @@ export function TypeCurveWellsPage({ typeCurveId, onExit }: Props) {
     [wells, membership, tc],
   );
   const anySwitched = streamInfo.some((i) => i.switched);
+  // The stream-only table: the endpoint's rows, or (older backend) bare
+  // api10s from the membership so a stream-only well is never hidden.
+  const streamOnlyShown = useMemo<StreamOnlyWell[]>(() => {
+    if (streamOnly.length > 0) return streamOnly;
+    return streamInfo.flatMap((i) =>
+      i.extras.map((a) => ({
+        stream: i.stream,
+        api10: a,
+        well_name: null,
+        well_operator: null,
+        well_formation: null,
+        well_county: null,
+        well_first_prod_date: null,
+        well_lateral_ft: null,
+        well_water_source: null,
+        well_wor_total_24: null,
+        distance_mi: null,
+        added_at: null,
+        known: true,
+        has_forecast: true,
+      })),
+    );
+  }, [streamOnly, streamInfo]);
+  const streamOnlyNoForecast = useMemo(
+    () => [...new Set(streamOnlyShown.filter((r) => r.known && !r.has_forecast).map((r) => r.api10))],
+    [streamOnlyShown],
+  );
   const qcInfo = streamInfo.find((i) => i.stream === qcStream);
   // Water chip: the wells that FEED water (the cohort when nothing is switched).
   const waterFeedApi10s = useMemo(
@@ -700,27 +773,111 @@ export function TypeCurveWellsPage({ typeCurveId, onExit }: Props) {
                 {!i.ratio && i.switched && i.counts.members < 3 &&
                   " · fewer than 3 wells: re-aggregation will refuse"}
               </span>
-              {i.extras.length > 0 && (
-                <div style={{ marginTop: 4, display: "flex", flexWrap: "wrap", gap: 6 }}>
-                  <span className="muted">{i.stream}-only wells:</span>
-                  {i.extras.map((a) => (
-                    <span key={a} className="badge badge-muted" title={`Outside the oil cohort; feeds ${i.stream} only`}>
-                      {a}{" "}
-                      <button
-                        type="button"
-                        className="link-btn"
-                        disabled={busy != null}
-                        title={`Stop using ${a} for ${i.stream}`}
-                        onClick={() => void applySwitch(i.stream, { remove_extra: [a] })}
-                      >
-                        ×
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              )}
             </div>
           ))}
+          {streamOnlyShown.length > 0 && (
+            <div style={{ marginTop: 8 }}>
+              <div style={{ display: "flex", alignItems: "baseline", gap: 12, flexWrap: "wrap" }}>
+                <strong style={{ fontSize: 14 }}>Wells that feed one stream only</strong>
+                <span className="muted" style={{ fontSize: 13 }}>
+                  outside the oil cohort; they teach the ratio, which is applied to
+                  this curve&apos;s own oil
+                </span>
+                {streamOnlyNoForecast.length > 0 && (
+                  <button
+                    type="button"
+                    className="tb-btn"
+                    disabled={busy != null}
+                    title="These wells have no oil forecast yet, so they do not count toward the ratio fit."
+                    onClick={() => void forecastStreamOnly(streamOnlyNoForecast)}
+                  >
+                    {busy === "forecasting-extra"
+                      ? "forecasting…"
+                      : `Forecast ${streamOnlyNoForecast.length} without a forecast`}
+                  </button>
+                )}
+              </div>
+              <div className="review-table" style={{ maxHeight: 260, overflowY: "auto", marginTop: 4 }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>feeds</th>
+                      <th>api10</th>
+                      <th>well name</th>
+                      <th>formation</th>
+                      <th>operator</th>
+                      <th>county</th>
+                      <th>First Prod Date</th>
+                      <th>lateral (ft)</th>
+                      <th>water data</th>
+                      <th>water / oil 1–24</th>
+                      <th title="Miles from the nearest cohort well in map view. 0 = the laterals cross or overlap in plan.">
+                        mi from cohort
+                      </th>
+                      <th>remove</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {streamOnlyShown.map((r) => (
+                      <tr key={`${r.stream}:${r.api10}`}>
+                        <td>
+                          <span className="badge badge-muted">{r.stream}-only</span>
+                          {!r.known && (
+                            <span className="badge badge-err" title="Not in the local wells table (never synced): it cannot feed the fit.">
+                              unknown well
+                            </span>
+                          )}
+                          {r.known && !r.has_forecast && (
+                            <span className="badge badge-warn" title="No oil forecast yet: it does not count toward the ratio fit.">
+                              no forecast
+                            </span>
+                          )}
+                        </td>
+                        <td>{r.api10}</td>
+                        <td>{r.well_name ?? "—"}</td>
+                        <td>{r.well_formation ?? "—"}</td>
+                        <td>{r.well_operator ?? "—"}</td>
+                        <td>{r.well_county ?? "—"}</td>
+                        <td>{r.well_first_prod_date ?? "—"}</td>
+                        <td>{fmtInt(r.well_lateral_ft)}</td>
+                        <td>
+                          <WaterSourceBadge source={r.well_water_source} />
+                        </td>
+                        <td>{fmtWor(r.well_wor_total_24)}</td>
+                        <td>{r.distance_mi != null ? r.distance_mi.toFixed(1) : "—"}</td>
+                        <td>
+                          <button
+                            type="button"
+                            className="link-btn"
+                            disabled={busy != null}
+                            style={{ color: "#dc2626" }}
+                            title={`Stop using ${r.api10} for ${r.stream}. It was never in the oil cohort.`}
+                            onClick={() => void applySwitch(r.stream, { remove_extra: [r.api10] })}
+                          >
+                            remove
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+          <div style={{ marginTop: 6, fontSize: 13 }}>
+            <a
+              className="link-btn"
+              href={`#/type-curves/${typeCurveId}/add-wells`}
+              title="Open the map for this curve. Stage wells outside the cohort, then choose 'Add as water-only'. Set the water-data filter to measured to see candidates."
+            >
+              add water-only wells from the map →
+            </a>
+            <span className="muted">
+              {" "}
+              (needs water in ratio mode; set the map&apos;s water-data filter to
+              &ldquo;measured&rdquo; to see candidates)
+            </span>
+          </div>
           <div
             style={{
               display: "flex",

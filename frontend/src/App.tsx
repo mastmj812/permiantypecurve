@@ -174,6 +174,13 @@ export function App() {
           tcId: tc.id,
           tcName: tc.name,
           existingApi10s: new Set(tc.included_api10s ?? []),
+          ratioStreams: (["gas", "water"] as const).filter(
+            (s) => tc.series?.streams?.[s]?.fitted?.mode === "ratio",
+          ),
+          streamOnly: {
+            gas: Object.keys(tc.stream_membership?.gas?.extra ?? {}),
+            water: Object.keys(tc.stream_membership?.water?.extra ?? {}),
+          },
         });
       } catch (e) {
         console.error("failed to enter add-wells mode", e);
